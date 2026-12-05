@@ -1,0 +1,52 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #f3f5fa;
+  --card: #ffffff;
+  --primary: #1d6ff2;
+  --primary-dark: #0f56ce;
+  --green: #1fa36b;
+  --red: #e5484d;
+  --orange: #e97a1e;
+  --purple: #7c4dce;
+  --text: #17233b;
+  --muted: #6b7686;
+  --border: #e4e8f0;
+}
+.dark {
+  --bg: #0f1420;
+  --card: #1a2233;
+  --text: #eef2f8;
+  --muted: #9aa7bd;
+  --border: #2a3648;
+}
+html,
+body {
+  background: var(--bg);
+  color: var(--text);
+}
+body {
+  font-family: var(--font-nunito), system-ui, -apple-system, "Segoe UI", Roboto,
+    Helvetica, Arial, sans-serif;
+}
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+.card {
+  background: var(--card);
+  border-radius: 18px;
+  box-shadow: 0 2px 12px rgba(23, 35, 59, 0.06);
+  border: 1px solid var(--border);
+}
+.btn-primary {
+  background: linear-gradient(135deg, #1d6ff2, #0f56ce);
+  color: #fff;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  scrollbar-width: none;
+}
