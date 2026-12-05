@@ -34,6 +34,77 @@ function todayLong(): string {
   return new Date().toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long" });
 }
 
+/* ---------------- Login / sessão ---------------- */
+interface AuthStatus {
+  connected: boolean;
+  email: string | null;
+  lastSync: string | null;
+  googleConfigured: boolean;
+  mode: string;
+  syncSummary: { courses: number; activities: number; materials: number; announcements: number } | null;
+}
+interface SyncActivity {
+  id: string;
+  courseId: string;
+  courseName: string;
+  title: string;
+  dueDate: { year: number; month: number; day: number } | null;
+  maxPoints: number | null;
+}
+interface SyncResult {
+  ok: boolean;
+  courses: { id: string; name: string; section?: string }[];
+  totalCourses: number;
+  totalActivities: number;
+  totalMaterials: number;
+  totalAnnouncements: number;
+  activities: SyncActivity[];
+  lastSync: string;
+}
+const SYNC_KEY = "estuda-sync-v1";
+const AUTH_ERRORS: Record<string, string> = {
+  denied: "Você negou o acesso no Google. Toque em Entrar de novo e aceite os escopos de leitura.",
+  exchange: "O Google recusou a troca do código por tokens. Toque em Entrar de novo.",
+  encryption: "Falta configurar a ENCRYPTION_KEY no Vercel — veja o passo a passo em Perfil → Conectar ao Classroom.",
+  userinfo: "Não foi possível ler o e-mail da conta Google. Toque em Entrar de novo.",
+  state: "A verificação de segurança do login falhou. Toque em Entrar de novo.",
+  missing_code: "O Google não devolveu o código de login. Toque em Entrar de novo.",
+  not_configured: "As credenciais do Google ainda não foram configuradas — veja o passo a passo em Perfil → Conectar ao Classroom.",
+};
+
+/** Funde as turmas/atividades reais do Classroom no estado local (sem apagar a demonstração). */
+function mergeSync(s: AppState, r: SyncResult): AppState {
+  const colors = ["#1FA36B", "#1D6FF2", "#7C4DCE", "#E97A1E", "#D6336C", "#E5484D"];
+  const subjects = [...s.subjects];
+  const courseToSubject = new Map<string, string>();
+  r.courses.forEach((c) => {
+    const existing = subjects.find((x) => x.name.toLowerCase() === c.name.toLowerCase());
+    if (existing) { courseToSubject.set(c.id, existing.id); return; }
+    const id = `cls-${c.id}`;
+    subjects.push({ id, name: c.name, color: colors[subjects.length % colors.length], grade: null, turma: c.section || "Google Classroom", aulas: "a definir" });
+    courseToSubject.set(c.id, id);
+  });
+  const assignments = [...s.assignments];
+  const events = [...s.events];
+  r.activities.forEach((a) => {
+    if (assignments.some((x) => x.title === a.title)) return;
+    const subjectId = courseToSubject.get(a.courseId) || "bio";
+    const dueISO = a.dueDate
+      ? `${a.dueDate.year}-${String(a.dueDate.month).padStart(2, "0")}-${String(a.dueDate.day).padStart(2, "0")}`
+      : dayISO(addDays(new Date(), 7));
+    const dueLabel = dueISO === dayISO(new Date()) ? "hoje, 23:59" : `até ${fmtDateBR(dueISO)}`;
+    assignments.push({ id: `sync-${a.id}`, subjectId, title: a.title, dueISO: `${dueISO}T23:59`, dueLabel });
+    if (!events.some((e) => e.title === a.title)) {
+      events.push({ id: `ev-sync-${a.id}`, title: a.title, dateISO: dueISO, time: "23:59", type: "entrega", origin: "classroom" });
+    }
+  });
+  const inbox = [
+    { id: `i-sync-${r.lastSync}`, subjectId: courseToSubject.values().next().value || "bio", kind: "aviso" as const, title: "Classroom sincronizado", text: `${r.totalCourses} turma(s), ${r.totalActivities} atividade(s), ${r.totalMaterials} material(is) e ${r.totalAnnouncements} aviso(s) importados do Google Classroom.`, timeISO: new Date().toISOString(), read: false },
+    ...s.inbox,
+  ];
+  return { ...s, subjects, assignments, events, inbox };
+}
+
 export default function Home() {
   const [state, setState] = useState<AppState>(() => buildSeed(new Date()));
   const [loaded, setLoaded] = useState(false);
@@ -49,16 +120,79 @@ export default function Home() {
   const [mergeTo, setMergeTo] = useState("");
   const [toast, setToast] = useState("");
   const [calMonth, setCalMonth] = useState(() => { const n = new Date(); return { y: n.getFullYear(), m: n.getMonth() }; });
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncInfo, setSyncInfo] = useState<SyncResult | null>(null);
+
+  const update = (fn: (s: AppState) => AppState) => setState((prev) => fn(prev));
+  const say = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 3000); };
+  const refreshAuth = async () => {
+    try {
+      const r = await fetch("/api/auth/status");
+      setAuth(await r.json());
+    } catch { /* segue em modo demonstração */ }
+  };
+  const runSync = async (afterLogin = false) => {
+    setSyncing(true);
+    try {
+      const r = await fetch("/api/sync", { method: "POST" });
+      const j = await r.json();
+      if (!r.ok) {
+        say(j.message || "Não foi possível sincronizar agora.");
+        if (afterLogin) { setTab("perfil"); setShowConnect(true); }
+        return;
+      }
+      const result = j as SyncResult;
+      setSyncInfo(result);
+      try { localStorage.setItem(SYNC_KEY, JSON.stringify(result)); } catch { /* sem armazenamento */ }
+      update((s) => mergeSync(s, result));
+      await refreshAuth();
+      say(`Sincronizado: ${result.totalCourses} turma(s), ${result.totalActivities} atividade(s) importada(s).`);
+    } catch {
+      say("Falha de rede ao sincronizar. Tente de novo.");
+    } finally {
+      setSyncing(false);
+    }
+  };
+  const doLogin = () => {
+    if (auth && !auth.googleConfigured) {
+      setTab("perfil"); setShowConnect(true);
+      say("Falta configurar as credenciais do Google — veja o passo a passo.");
+      return;
+    }
+    window.location.href = "/api/auth/google";
+  };
 
   useEffect(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) setState(JSON.parse(raw) as AppState);
+      const syncRaw = localStorage.getItem(SYNC_KEY);
+      if (syncRaw) setSyncInfo(JSON.parse(syncRaw) as SyncResult);
     } catch { /* seed de demonstração permanece */ }
     setLoaded(true);
     if (process.env.NODE_ENV === "production" && "serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
+    refreshAuth();
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("login") === "ok") {
+      window.history.replaceState({}, "", "/");
+      say("Login feito! Sincronizando turmas...");
+      runSync(true);
+    } else if (params.get("auth") === "error") {
+      const reason = params.get("reason") || "";
+      window.history.replaceState({}, "", "/");
+      setTab("perfil"); setShowConnect(true);
+      say(AUTH_ERRORS[reason] || "O login não foi concluído. Toque em Entrar de novo.");
+    } else if (params.get("logout") === "1") {
+      window.history.replaceState({}, "", "/");
+      setAuth((a) => (a ? { ...a, connected: false, email: null, lastSync: null, syncSummary: null } : a));
+      setSyncInfo(null);
+      try { localStorage.removeItem(SYNC_KEY); } catch { /* sem armazenamento */ }
+      say("Você saiu da conta Google.");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -67,8 +201,6 @@ export default function Home() {
     document.documentElement.classList.toggle("dark", state.dark);
   }, [state, loaded]);
 
-  const update = (fn: (s: AppState) => AppState) => setState((prev) => fn(prev));
-  const say = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 3000); };
   const unread = state.inbox.filter((i) => !i.read).length;
   const suggestion = state.inbox.find((i) => i.suggestion);
 
@@ -160,7 +292,8 @@ export default function Home() {
 
       {tab === "inicio" && (
         <HomeTab state={state} summaryText={summaryText} unread={unread} markRead={markRead} markAllRead={markAllRead}
-          goAgenda={() => setTab("agenda")} goStudy={() => { setTab("estudar"); }} />
+          goAgenda={() => setTab("agenda")} goStudy={() => { setTab("estudar"); }}
+          auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={doLogin} onSync={() => runSync(false)} />
       )}
       {tab === "materias" && (
         <SubjectsTab state={state} selected={selectedSubject} setSelected={setSelectedSubject} subTab={subTab} setSubTab={setSubTab}
@@ -176,7 +309,8 @@ export default function Home() {
         <StudyTab state={state} update={update} topic={studyTopic} setTopic={setStudyTopic} mode={studyMode} setMode={setStudyMode} say={say} />
       )}
       {tab === "perfil" && (
-        <ProfileTab state={state} update={update} exportData={exportData} wipeAll={wipeAll} showConnect={showConnect} setShowConnect={setShowConnect} />
+        <ProfileTab state={state} update={update} exportData={exportData} wipeAll={wipeAll} showConnect={showConnect} setShowConnect={setShowConnect}
+          auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={doLogin} onSync={() => runSync(false)} />
       )}
 
       {toast && (
@@ -201,14 +335,55 @@ export default function Home() {
   );
 }
 
+/* ---------------- Login ---------------- */
+function LoginBanner({ auth, syncing, syncInfo, onLogin, onSync }: {
+  auth: AuthStatus | null; syncing: boolean; syncInfo: SyncResult | null;
+  onLogin: () => void; onSync: () => void;
+}) {
+  if (auth?.connected) {
+    return (
+      <section className="card border-2 p-4" style={{ borderColor: "#1FA36B" }}>
+        <p className="text-sm font-black text-[#1FA36B]">✅ Conectado como {auth.email}</p>
+        <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+          Sincronizado {auth.lastSync ? relTime(auth.lastSync) : "agora"}
+          {syncInfo ? ` · ${syncInfo.totalCourses} turma(s), ${syncInfo.totalActivities} atividade(s)` : ""}
+        </p>
+        <div className="mt-3 flex gap-2">
+          <button onClick={onSync} disabled={syncing} className="btn-primary flex-1 rounded-full px-4 py-2 text-sm font-black text-white disabled:opacity-50">
+            {syncing ? "Sincronizando turmas..." : "🔄 Sincronizar agora"}
+          </button>
+          <a href="/api/auth/logout" className="rounded-full border px-4 py-2 text-sm font-bold" style={{ borderColor: "var(--border)" }}>Sair</a>
+        </div>
+      </section>
+    );
+  }
+  return (
+    <section className="card p-4">
+      <p className="text-sm font-black">🔐 Entrar com a conta Google (escola)</p>
+      <p className="mt-1 text-sm leading-snug" style={{ color: "var(--muted)" }}>
+        Você está no modo demonstração. Entre com a conta da escola para trazer suas turmas, atividades e avisos reais do Classroom.
+      </p>
+      <button onClick={onLogin} className="btn-primary mt-3 w-full rounded-full px-4 py-2.5 text-sm font-black text-white">
+        Entrar com a conta Google (escola)
+      </button>
+      <p className="mt-2 text-[11px]" style={{ color: "var(--muted)" }}>
+        Somente leitura: o app nunca publica, entrega ou altera nada no Classroom. Sem credenciais configuradas, o botão abre o passo a passo de conexão.
+      </p>
+    </section>
+  );
+}
+
 /* ---------------- Início ---------------- */
-function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, goStudy }: {
+function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, goStudy, auth, syncing, syncInfo, onLogin, onSync }: {
   state: AppState; summaryText: string; unread: number;
   markRead: (id: string) => void; markAllRead: () => void;
   goAgenda: () => void; goStudy: () => void;
+  auth: AuthStatus | null; syncing: boolean; syncInfo: SyncResult | null;
+  onLogin: () => void; onSync: () => void;
 }) {
   return (
     <div className="space-y-3">
+      <LoginBanner auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={onLogin} onSync={onSync} />
       <h2 className="px-1 text-lg font-black">{todayGreeting()}</h2>
       <section className="btn-primary rounded-[18px] p-4 text-white shadow-md">
         <p className="text-[11px] font-black tracking-widest opacity-80">RESUMO DO DIA</p>
@@ -240,7 +415,7 @@ function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, 
           <h3 className="text-base font-black">Chegou no Classroom {unread > 0 && <span className="ml-1 rounded-full bg-[#E5484D] px-2 py-0.5 text-[11px] text-white">{unread} novo(s)</span>}</h3>
           {unread > 0 && <button onClick={markAllRead} className="text-xs font-bold text-[#1D6FF2]">Marcar tudo como lido</button>}
         </div>
-        <p className="mb-2 px-1 text-[11px]" style={{ color: "var(--muted)" }}>Dados de demonstração — não são posts reais do Classroom.</p>
+        <p className="mb-2 px-1 text-[11px]" style={{ color: "var(--muted)" }}>{auth?.connected ? "Turmas reais importadas do Classroom — os exemplos continuam para estudo." : "Dados de demonstração — não são posts reais do Classroom."}</p>
         <div className="space-y-2">
           {state.inbox.map((item) => (
             <article key={item.id} className="card p-3" style={{ opacity: item.read ? 0.65 : 1 }}>
@@ -756,9 +931,11 @@ function Tutor() {
 }
 
 /* ---------------- Perfil ---------------- */
-function ProfileTab({ state, update, exportData, wipeAll, showConnect, setShowConnect }: {
+function ProfileTab({ state, update, exportData, wipeAll, showConnect, setShowConnect, auth, syncing, syncInfo, onLogin, onSync }: {
   state: AppState; update: (fn: (s: AppState) => AppState) => void;
   exportData: () => void; wipeAll: () => void; showConnect: boolean; setShowConnect: (v: boolean) => void;
+  auth: AuthStatus | null; syncing: boolean; syncInfo: SyncResult | null;
+  onLogin: () => void; onSync: () => void;
 }) {
   const [syncStatus, setSyncStatus] = useState<string>("");
   const checkSync = async () => {
@@ -773,8 +950,28 @@ function ProfileTab({ state, update, exportData, wipeAll, showConnect, setShowCo
       <h2 className="px-1 text-lg font-black">Perfil</h2>
       <section className="card p-4">
         <p className="text-base font-black">Aluno · 2º ano B</p>
-        <p className="mt-1 inline-block rounded-full bg-[#FFF3D6] px-3 py-1 text-xs font-black text-[#8A5A00]">Modo demonstração — sincronização real não ativa</p>
-        <p className="mt-2 text-sm" style={{ color: "var(--muted)" }}>Os dados exibidos são de exemplo, para testar o app. Nada aqui veio do seu Classroom de verdade.</p>
+        {auth?.connected ? (
+          <>
+            <p className="mt-1 inline-block rounded-full bg-[#E6F7EE] px-3 py-1 text-xs font-black text-[#1FA36B]">✅ Conectado como {auth.email}</p>
+            <p className="mt-2 text-sm">Última sincronização: {auth.lastSync ? relTime(auth.lastSync) : "ainda não sincronizado"}{syncInfo ? ` · ${syncInfo.totalCourses} turma(s), ${syncInfo.totalActivities} atividade(s)` : ""}</p>
+            {syncInfo && syncInfo.courses.length > 0 && (
+              <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Turmas: {syncInfo.courses.map((c) => c.name).join(", ")}</p>
+            )}
+            <div className="mt-3 flex gap-2">
+              <button onClick={onSync} disabled={syncing} className="btn-primary flex-1 rounded-full px-4 py-2 text-sm font-black text-white disabled:opacity-50">{syncing ? "Sincronizando..." : "🔄 Sincronizar agora"}</button>
+              <a href="/api/auth/logout" className="rounded-full border px-4 py-2 text-sm font-bold" style={{ borderColor: "var(--border)" }}>Sair</a>
+            </div>
+          </>
+        ) : (
+          <>
+            <p className="mt-1 inline-block rounded-full bg-[#FFF3D6] px-3 py-1 text-xs font-black text-[#8A5A00]">Não conectado — modo demonstração</p>
+            <p className="mt-2 text-sm" style={{ color: "var(--muted)" }}>Os dados exibidos são de exemplo, para testar o app. Nada aqui veio do seu Classroom de verdade.</p>
+            <button onClick={onLogin} className="btn-primary mt-3 w-full rounded-full px-4 py-2.5 text-sm font-black text-white">Entrar com a conta Google (escola)</button>
+            {auth && !auth.googleConfigured && (
+              <p className="mt-2 text-xs font-bold text-[#8A5A00]">⚠️ As credenciais do Google ainda não foram configuradas. Siga o passo a passo abaixo — o login real só funciona depois disso.</p>
+            )}
+          </>
+        )}
         <p className="mt-2 text-sm">🔥 Sequência: {state.streak.length} dias estudados ({state.streak.map((d) => fmtDayMonth(d)).join(", ")})</p>
         <button onClick={checkSync} className="mt-2 rounded-full border px-3 py-1.5 text-xs font-bold" style={{ borderColor: "var(--border)" }}>Verificar status da sincronização</button>
         {syncStatus && <p className="mt-2 text-xs">{syncStatus}</p>}
@@ -784,24 +981,32 @@ function ProfileTab({ state, update, exportData, wipeAll, showConnect, setShowCo
         <h3 className="text-base font-black">Conectar ao Classroom</h3>
         {!showConnect ? (
           <>
-            <p className="mt-1 text-sm">Sincronização real: <b>ainda NÃO ativa</b>. Nenhuma credencial foi configurada.</p>
+            <p className="mt-1 text-sm">Sincronização real: <b>{auth?.connected ? "ATIVA — você está conectado" : "ainda NÃO ativa"}</b>. {auth?.connected ? "Suas turmas e atividades reais já estão sendo importadas." : "Siga o passo a passo para ligar a sincronização só do Classroom."}</p>
             <button onClick={() => setShowConnect(true)} className="btn-primary mt-3 rounded-full px-4 py-2 text-sm font-black text-white">Ver passos para conectar</button>
           </>
         ) : (
           <div className="mt-2 space-y-2 text-sm leading-relaxed">
+            <p className="font-bold">Passo a passo resumido — só Google Classroom:</p>
             <ol className="list-decimal space-y-1 pl-5">
-              <li>Criar um projeto no Google Cloud Console.</li>
-              <li>Ativar as APIs Classroom e Drive (e Calendar, opcional).</li>
-              <li>Configurar a tela de consentimento OAuth em <b>modo de teste</b>.</li>
-              <li>Cadastrar o e-mail do aluno como <b>usuário de teste</b> (dispensa a verificação do Google para uso pessoal).</li>
-              <li>Criar credenciais OAuth 2.0 (ID do cliente web) e preencher <code>.env.local</code> com <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code> e <code>GOOGLE_REDIRECT_URI</code>.</li>
-              <li>Configurar o Supabase (ver README) e a <code>ENCRYPTION_KEY</code> para guardar o refresh token criptografado.</li>
+              <li>No <b>Google Cloud Console</b> (console.cloud.google.com), crie um projeto e ative <b>apenas a Classroom API</b> (Drive API é opcional, só para baixar anexos).</li>
+              <li>Configure a <b>tela de consentimento OAuth em modo de teste</b> e cadastre o seu e-mail de aluno como <b>usuário de teste</b> — isso dispensa a verificação do Google para uso pessoal.</li>
+              <li>Crie credenciais <b>OAuth 2.0 — Aplicativo da Web</b>: origem autorizada <code>https://estuda-micaelmarques380-3161s-projects.vercel.app</code> e redirecionamento <code>https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback</code>.</li>
+              <li>Copie o <b>Client ID</b> e o <b>Client Secret</b> e gere a <code>ENCRYPTION_KEY</code> (32 bytes em base64).</li>
+              <li>No Vercel (projeto <b>estuda-</b> → Settings → Environment Variables, Production), preencha <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, <code>GOOGLE_REDIRECT_URI</code>, <code>NEXTAUTH_URL</code> e <code>ENCRYPTION_KEY</code>. Supabase (<code>SUPABASE_URL</code>, <code>SUPABASE_ANON_KEY</code>, <code>SUPABASE_SERVICE_ROLE_KEY</code>) é opcional — sem ele, a sessão fica no cookie seguro do navegador.</li>
+              <li>Faça o <b>redeploy</b> no Vercel para as variáveis valerem.</li>
+              <li>Volte aqui e toque em <b>Entrar com a conta Google (escola)</b>, escolha a <b>conta da escola</b> (a mesma do Classroom) e aceite <b>somente os escopos de leitura</b> do Classroom.</li>
+              <li>Confirme a primeira sincronização e confira se as turmas e atividades apareceram.</li>
             </ol>
-            <p className="rounded-xl bg-[#FDECEC] p-3 text-sm font-semibold text-[#8A1F22]">⚠️ Atenção: a conta da escola pode bloquear apps externos. Teste o login no primeiro dia; se bloquear, peça liberação à TI da escola ou use o modo manual por upload de arquivos.</p>
+            <p className="text-sm"><b>Escopos pedidos (só leitura):</b> classroom.courses.readonly, classroom.coursework.me.readonly, classroom.courseworkmaterials.readonly, classroom.announcements.readonly, classroom.topics.readonly, classroom.student-submissions.me.readonly.</p>
+            <p className="text-sm"><b>O que o app lê:</b> turmas, atividades, materiais, avisos e suas entregas/notas. <b>O que NUNCA faz:</b> publicar, entregar ou alterar nada no Classroom.</p>
+            <p className="rounded-xl bg-[#FDECEC] p-3 text-sm font-semibold text-[#8A1F22]">⚠️ Se der “acesso bloqueado” ou “app não verificado”: a conta da escola pode bloquear apps externos. Peça liberação à TI da escola ou use o modo manual por upload de arquivos.</p>
             <p className="text-sm"><b>Alternativa sem conexão:</b> modo manual — envie PDFs e fotos do caderno na Biblioteca de cada matéria.</p>
-            <a href="/api/auth/google" className="btn-primary inline-block rounded-full px-4 py-2 text-sm font-black text-white">Conectar conta Google</a>
-            <p className="text-xs" style={{ color: "var(--muted)" }}>Sem credenciais configuradas, essa rota explica o que falta — ela não inventa uma conexão.</p>
-            <button onClick={() => setShowConnect(false)} className="block text-xs font-bold text-[#1D6FF2]">Esconder passos</button>
+            <a href="https://github.com/Micael07/estuda-/blob/main/COMO_SINCRONIZAR_CLASSROOM.md" target="_blank" rel="noreferrer" className="font-bold text-[#1D6FF2]">📄 Guia completo: COMO_SINCRONIZAR_CLASSROOM.md</a>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button onClick={onLogin} className="btn-primary rounded-full px-4 py-2 text-sm font-black text-white">Entrar com a conta Google</button>
+              <button onClick={() => setShowConnect(false)} className="rounded-full border px-4 py-2 text-xs font-bold" style={{ borderColor: "var(--border)" }}>Esconder passos</button>
+            </div>
+            <p className="text-xs" style={{ color: "var(--muted)" }}>Sem credenciais configuradas, o login abre este passo a passo em vez de um erro seco — a conexão nunca é inventada.</p>
           </div>
         )}
       </section>
@@ -827,7 +1032,7 @@ function ProfileTab({ state, update, exportData, wipeAll, showConnect, setShowCo
       <section className="card p-4">
         <h3 className="text-base font-black">Sobre e privacidade</h3>
         <p className="mt-1 text-sm leading-relaxed">Estuda+ só lê o Classroom — nunca publica, entrega ou altera nada em seu nome. Escopos de leitura apenas. Em modo demonstração, nenhum dado sai do seu aparelho.</p>
-        <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Versão 1.0.0 · Produção (Next.js) · PWA instalável</p>
+        <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Versão 1.1.0 · Produção (Next.js) · PWA instalável · Login Google (só Classroom)</p>
       </section>
     </div>
   );
