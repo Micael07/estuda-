@@ -62,12 +62,45 @@ export async function GET(req: NextRequest) {
     }
 
     // E-mail da conta que acabou de entrar (deve ser a conta da escola).
-    const meRes = await fetch(
-      "https://www.googleapis.com/oauth2/v2/userinfo",
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
-    const me = await meRes.json().catch(() => ({}));
-    const email = String(me?.email || "");
+    // Três tentativas, nesta ordem — só falha se as três falharem:
+    // (a) userinfo do Google (precisa dos escopos openid/email/profile);
+    // (b) perfil do Classroom (GET userProfiles/me — funciona com os
+    // escopos do Classroom e devolve e-mail/nome mesmo sem os de
+    // identidade); (c) payload do id_token JWT devolvido na troca do code.
+    let email = "";
+    try {
+      const meRes = await fetch(
+        "https://www.googleapis.com/oauth2/v2/userinfo",
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      if (meRes.ok) {
+        const me = await meRes.json().catch(() => ({}));
+        email = String(me?.email || "");
+      }
+    } catch { /* tenta a próxima fonte */ }
+    if (!email) {
+      try {
+        const profRes = await fetch(
+          "https://classroom.googleapis.com/v1/userProfiles/me",
+          { headers: { Authorization: `Bearer ${accessToken}` } }
+        );
+        if (profRes.ok) {
+          const prof = await profRes.json().catch(() => ({}));
+          email = String(prof?.emailAddress || "");
+        }
+      } catch { /* tenta a próxima fonte */ }
+    }
+    if (!email && typeof data.id_token === "string") {
+      try {
+        const payloadB64 = data.id_token.split(".")[1] || "";
+        const payloadJson = Buffer.from(
+          payloadB64.replace(/-/g, "+").replace(/_/g, "/"),
+          "base64"
+        ).toString("utf8");
+        const payload = JSON.parse(payloadJson) as { email?: unknown };
+        email = String(payload?.email || "");
+      } catch { /* sem e-mail no id_token */ }
+    }
     if (!email) {
       return redirectTo(req, "/?auth=error&reason=userinfo");
     }
