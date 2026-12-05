@@ -21,7 +21,7 @@ Fontes (3)                Etapas (2)                 Saídas (4)
 
 - **Frontend (entrega imediata):** Space/web app mobile-first, pt-BR, PWA instalável, persistência local (localStorage) — progresso, lidos, eventos confirmados/ignorados, lembretes, uploads locais (FileReader → data URL local).
 - **Alvo de produção (documento):** Next.js + TypeScript + Tailwind + shadcn/ui (PWA). Backend: Supabase (Postgres + pgvector + Storage) ou rotas Next.js / Edge Functions. IA: modelo de linguagem + embeddings. Jobs: cron de sincronização e processamento de arquivos.
-- **Sincronização real:** código estruturado e pronto para ligar via variáveis de ambiente (ver `sync/` abaixo e a tela "Conectar ao Classroom" no app). NÃO está ativa nesta entrega: nenhuma credencial foi fornecida e nada é inventado como conectado. Modo demonstração/manual já vem carregado com os dados reais do exemplo (Biologia, Matemática, Português, História — dez/2026).
+- **Sincronização real (v1.1.0):** login visível, sessão cifrada e `POST /api/sync` real implementados (ver seção 6b e `COMO_SINCRONIZAR_CLASSROOM.md`). NÃO está ativa em produção porque nenhuma credencial do Google foi fornecida — nada é inventado como conectado. Modo demonstração/manual já vem carregado com os dados reais do exemplo (Biologia, Matemática, Português, História).
 
 ## 2. Esquema do banco (mínimo, do documento)
 
@@ -53,11 +53,10 @@ Regras: histórico completo — nada some se o professor apagar/editar (marca-se
 | `classroom.announcements.readonly` | Avisos dos professores |
 | `classroom.topics.readonly` | Tópicos/assuntos das turmas |
 | `classroom.student-submissions.me.readonly` | Status e notas das minhas entregas |
-| `drive.readonly` | Baixar/exportar anexos (Docs, Slides, PDF, imagens) |
+| `drive.readonly` (opcional) | Baixar/exportar anexos (Docs, Slides, PDF, imagens) — só para anexos |
 | `calendar.readonly` (opcional) | Ler o calendário da turma |
-| `calendar.events` (opcional, só com aprovação) | Criar eventos no calendário pessoal |
 
-Nenhum escopo de escrita no Classroom. Tokens com refresh token guardado criptografado no servidor; RLS no banco; botão "apagar tudo".
+O login pede **somente os 6 escopos do Classroom**; Drive e Calendar são opcionais e não entram no fluxo padrão. Nenhum escopo de escrita no Classroom. Tokens com refresh token guardado criptografado no servidor; RLS no banco; botão "apagar tudo".
 
 ## 4. Plano de telas (navegação inferior: Início, Matérias, Agenda, Estudar, Perfil)
 
@@ -74,15 +73,23 @@ Nenhum escopo de escrita no Classroom. Tokens com refresh token guardado criptog
 - Datas detectadas são sugestões, nunca eventos automáticos.
 - Nunca gerar resposta pronta para atividade avaliativa.
 
-## 6. Configuração do Google Cloud (para a sincronização real — pendente)
+## 6. Configuração do Google Cloud (para a sincronização real)
 
-1. Criar projeto no Google Cloud Console; ativar Classroom API, Drive API e (opcional) Calendar API.
+**Guia completo, só Classroom:** [`COMO_SINCRONIZAR_CLASSROOM.md`](COMO_SINCRONIZAR_CLASSROOM.md) — com URLs, cliques, variáveis do Vercel, checklist e erros comuns. Resumo:
+
+1. Criar projeto no Google Cloud Console; ativar **apenas a Classroom API** (Drive API opcional, só para anexos).
 2. Tela de consentimento OAuth: app em **modo de teste**, cadastrar o e-mail do aluno como usuário de teste (dispensa a verificação do Google para uso pessoal).
-3. Criar credenciais OAuth 2.0 (ID do cliente web) e configurar URIs de redirecionamento do app.
+3. Criar credenciais OAuth 2.0 (Aplicativo da Web) com origem autorizada `https://estuda-micaelmarques380-3161s-projects.vercel.app` e redirecionamento `https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback`.
 4. (Opcional) Pub/Sub: criar tópico e registrar push notifications do Classroom; manter o polling de 15 min como garantia.
-5. Variáveis de ambiente: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `OPENAI_API_KEY` (ou outro provedor de IA), `SYNC_INTERVAL_MINUTES=15`, `ENCRYPTION_KEY` (tokens).
+5. Variáveis de ambiente no Vercel (projeto `estuda-`, Production): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `NEXTAUTH_URL`, `ENCRYPTION_KEY`, `SYNC_INTERVAL_MINUTES=15` — e, se quiser persistência em nuvem, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`. Depois, redeploy.
 
-## 7. Riscos e limites (do documento)
+## 6b. Login — como funciona (v1.1.0)
+
+- **Botão visível:** "Entrar com a conta Google (escola)" no topo da tela **Início** e em **Perfil**, com o selo de status sempre visível: "Não conectado — modo demonstração" ou "Conectado como \<email\> — sincronizado há X".
+- **Sessão:** após o callback do Google, o code é trocado por tokens; o refresh token é cifrado (AES-256-GCM, `ENCRYPTION_KEY`) e guardado num cookie httpOnly seguro. Quando o Supabase está configurado, o refresh token cifrado também é salvo em `User.google_refresh_token_encrypted`. Rotas: `/api/auth/google` (início, com `state` anti-CSRF), `/api/auth/google/callback`, `/api/auth/status` (conectado/e-mail/última sync) e `/api/auth/logout` (apaga a sessão).
+- **Sem credenciais:** o botão Entrar não mostra erro seco — abre a tela de conexão com o passo a passo. `/api/auth/google` sem credenciais responde 503 explicativo.
+- **Primeira sincronização:** após o login, o app dispara `POST /api/sync` e mostra "Sincronizando turmas..." e depois "X turmas, Y atividades importadas". As turmas e atividades reais são fundidas ao estado local (as de demonstração continuam). Sem login, `POST /api/sync` responde 401 em pt-BR; com a conta da escola bloqueando, 403 com a instrução de pedir liberação à TI.
+- **Modo demonstração:** o app nunca trava sem credenciais nem sem login.
 
 - A conta da escola pode bloquear apps externos — testar o login no primeiro dia; se bloquear, pedir liberação à TI ou usar o modo manual por upload.
 - Escopos do Classroom/Drive exigem verificação do Google para uso público; uso pessoal fica em modo de teste.
@@ -135,19 +142,21 @@ Visual: fonte Nunito auto-hospedada via `next/font` (nenhuma fonte externa), fun
 - Simulado de 6 questões mistas com cronômetro de 20 min; quiz de Divisão celular (10), Genética (5) e Funções (5), todos com correção comentada e fonte.
 - Flashcards 6 + 4 + 3, discursiva com 5 pontos de verificação, mapa mental só de Divisão celular, Tutor guiado em 5 passos só de Divisão celular.
 - Upload local de PDF/imagem (máx. ~1,5 MB, guardado como dataURL), renomear/trocar cor/unificar matérias, calendário navegável, lembretes 3d/1d/2h, plano semanal marcável, sequência de dias estudados, exportar JSON e apagar tudo.
-- Rotas de API reais (`/api/auth/google`, `/api/auth/google/callback`, `/api/sync`, `/api/classroom/courses`, `/api/classroom/coursework`) que retornam 503 explicativo em modo demonstração, e esquema Supabase em `supabase/schema.sql`.
+- Rotas de API reais (`/api/auth/google`, `/api/auth/google/callback`, `/api/auth/status`, `/api/auth/logout`, `/api/sync`, `/api/classroom/courses`, `/api/classroom/coursework`): login com sessão cifrada em cookie httpOnly (+ Supabase quando configurado), sincronização real do Classroom com contagens e fusão das turmas/atividades no app, e 503 explicativo em modo demonstração. Esquema Supabase em `supabase/schema.sql`.
 
 ## 12. Como configurar Google Cloud / Supabase (para a sincronização real)
 
-1. **Google Cloud:** crie um projeto no Google Cloud Console; ative as APIs **Classroom** e **Drive** (e **Calendar**, opcional).
+**Siga o guia completo, só Classroom:** [`COMO_SINCRONIZAR_CLASSROOM.md`](COMO_SINCRONIZAR_CLASSROOM.md) — ele é a referência (URLs, cliques, variáveis do Vercel, checklist e erros comuns). Resumo:
+
+1. **Google Cloud:** crie um projeto; ative **apenas a Classroom API** (Drive API opcional, só para anexos).
 2. **Tela de consentimento OAuth:** app em **modo de teste**; cadastre o e-mail do aluno como **usuário de teste** (dispensa a verificação do Google para uso pessoal).
-3. **Credenciais:** crie credenciais OAuth 2.0 (ID do cliente web) e anote o ID e o segredo.
-4. **Variáveis:** copie `.env.example` para `.env.local` e preencha `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` (ex.: `http://localhost:3000/api/auth/google/callback`), `NEXTAUTH_URL` e `ENCRYPTION_KEY` (32 bytes em base64: `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`).
-5. **Supabase:** crie um projeto, rode `supabase/schema.sql` no SQL Editor (Postgres + pgvector, RLS por `auth.uid()`), e preencha `SUPABASE_URL`, `SUPABASE_ANON_KEY` e `SUPABASE_SERVICE_ROLE_KEY`.
-6. **Conectar:** no app, Perfil → Conectar ao Classroom → "Conectar conta Google". Depois, `POST /api/sync` executa a primeira sincronização.
+3. **Credenciais:** OAuth 2.0 (Aplicativo da Web) com origem `https://estuda-micaelmarques380-3161s-projects.vercel.app` e redirecionamento `https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback`.
+4. **Variáveis no Vercel** (projeto `estuda-`, Production): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `NEXTAUTH_URL`, `ENCRYPTION_KEY` (32 bytes em base64: `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`), `SYNC_INTERVAL_MINUTES=15`. Depois, **redeploy**.
+5. **Supabase (opcional):** crie um projeto, rode `supabase/schema.sql` no SQL Editor (Postgres + pgvector, RLS por `auth.uid()`), e preencha `SUPABASE_URL`, `SUPABASE_ANON_KEY` e `SUPABASE_SERVICE_ROLE_KEY`. Sem ele, a sessão fica no cookie seguro e a sincronização funciona do mesmo jeito.
+6. **Conectar:** no app, toque em **Entrar com a conta Google (escola)** na tela Início, escolha a conta da escola e aceite somente os escopos de leitura. A primeira sincronização roda sozinha e mostra quantas turmas e atividades foram importadas.
 7. **Risco conhecido:** a conta da escola pode bloquear apps externos — teste o login no primeiro dia; se bloquear, peça liberação à TI ou use o modo manual por upload.
 
-Escopos usados (somente leitura): `classroom.courses.readonly`, `classroom.coursework.me.readonly`, `classroom.courseworkmaterials.readonly`, `classroom.announcements.readonly`, `classroom.topics.readonly`, `classroom.student-submissions.me.readonly`, `drive.readonly`, `calendar.readonly` (opcional).
+Escopos pedidos no login (somente leitura, só Classroom): `classroom.courses.readonly`, `classroom.coursework.me.readonly`, `classroom.courseworkmaterials.readonly`, `classroom.announcements.readonly`, `classroom.topics.readonly`, `classroom.student-submissions.me.readonly`. Opcionais, fora do fluxo padrão: `drive.readonly` (anexos) e `calendar.readonly` (calendário da turma).
 
 ## 13. Como publicar no Vercel
 
@@ -160,10 +169,9 @@ Escopos usados (somente leitura): `classroom.courses.readonly`, `classroom.cours
 
 ## 14. O que falta para a sincronização real
 
-- Credenciais Google Cloud + tela de consentimento em modo de teste com o e-mail do aluno cadastrado.
-- Projeto Supabase criado com o `schema.sql` aplicado.
-- Persistir o refresh token cifrado (AES-256-GCM, `ENCRYPTION_KEY`) na tabela `User` após o callback OAuth — hoje o callback cifra o token e informa o próximo passo, sem salvar.
-- Implementar o job de sincronização em `POST /api/sync` (ler token cifrado → renovar access token → Classroom API → gravar Post/Assignment/CalendarEvent) e o polling de 15 min (`SYNC_INTERVAL_MINUTES`).
+- Credenciais Google Cloud + tela de consentimento em modo de teste com o e-mail do aluno cadastrado (ver `COMO_SINCRONIZAR_CLASSROOM.md`).
+- Projeto Supabase criado com o `schema.sql` aplicado (opcional — sem ele a sessão fica no cookie e a sincronização funciona).
 - Testar se a conta da escola bloqueia apps externos.
 - Verificação do Google (só se o uso deixar de ser pessoal).
+- **Já implementado (v1.1.0):** login visível com sessão cifrada, persistência do refresh token cifrado (cookie httpOnly + Supabase quando configurado) e `POST /api/sync` real (turmas, atividades, materiais e avisos, com fusão no app). Falta apenas o polling automático de 15 min em segundo plano e a gravação das turmas importadas nas tabelas do Supabase (hoje a fusão é no aparelho do aluno).
 - Nada disso bloqueia o uso imediato em modo demonstração/manual.
