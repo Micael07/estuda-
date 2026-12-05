@@ -66,7 +66,7 @@ const AUTH_ERRORS: Record<string, string> = {
   denied: "Você negou o acesso no Google. Toque em Entrar de novo e aceite os escopos de leitura.",
   exchange: "O Google recusou a troca do código por tokens. Toque em Entrar de novo.",
   encryption: "Falta configurar a ENCRYPTION_KEY no Vercel — veja o passo a passo em Perfil → Conectar ao Classroom.",
-  userinfo: "Não foi possível ler o e-mail da conta Google. Toque em Entrar de novo.",
+  userinfo: "Não foi possível ler o e-mail da conta Google. Confira se os escopos openid, email e profile estão em Acesso a dados no Google Cloud e toque em Entrar de novo.",
   state: "A verificação de segurança do login falhou. Toque em Entrar de novo.",
   missing_code: "O Google não devolveu o código de login. Toque em Entrar de novo.",
   not_configured: "As credenciais do Google ainda não foram configuradas — veja o passo a passo em Perfil → Conectar ao Classroom.",
@@ -989,15 +989,15 @@ function ProfileTab({ state, update, exportData, wipeAll, showConnect, setShowCo
             <p className="font-bold">Passo a passo resumido — só Google Classroom:</p>
             <ol className="list-decimal space-y-1 pl-5">
               <li>No <b>Google Cloud Console</b> (console.cloud.google.com), crie um projeto e ative <b>apenas a Classroom API</b> (Drive API é opcional, só para baixar anexos).</li>
-              <li>Configure a <b>tela de consentimento OAuth em modo de teste</b> e cadastre o seu e-mail de aluno como <b>usuário de teste</b> — isso dispensa a verificação do Google para uso pessoal.</li>
+              <li>Configure a <b>tela de consentimento OAuth em modo de teste</b> e cadastre o seu e-mail de aluno como <b>usuário de teste</b> — isso dispensa a verificação do Google para uso pessoal. Em <b>Google Auth Platform → Acesso a dados</b>, adicione também os escopos de identidade <code>openid</code>, <code>email</code> e <code>profile</code> — sem eles o Google não devolve o seu e-mail e o login falha.</li>
               <li>Crie credenciais <b>OAuth 2.0 — Aplicativo da Web</b>: origem autorizada <code>https://estuda-micaelmarques380-3161s-projects.vercel.app</code> e redirecionamento <code>https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback</code>.</li>
               <li>Copie o <b>Client ID</b> e o <b>Client Secret</b> e gere a <code>ENCRYPTION_KEY</code> (32 bytes em base64).</li>
               <li>No Vercel (projeto <b>estuda-</b> → Settings → Environment Variables, Production), preencha <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, <code>GOOGLE_REDIRECT_URI</code>, <code>NEXTAUTH_URL</code> e <code>ENCRYPTION_KEY</code>. Supabase (<code>SUPABASE_URL</code>, <code>SUPABASE_ANON_KEY</code>, <code>SUPABASE_SERVICE_ROLE_KEY</code>) é opcional — sem ele, a sessão fica no cookie seguro do navegador.</li>
               <li>Faça o <b>redeploy</b> no Vercel para as variáveis valerem.</li>
-              <li>Volte aqui e toque em <b>Entrar com a conta Google (escola)</b>, escolha a <b>conta da escola</b> (a mesma do Classroom) e aceite <b>somente os escopos de leitura</b> do Classroom.</li>
+              <li>Volte aqui e toque em <b>Entrar com a conta Google (escola)</b>, escolha a <b>conta da escola</b> (a mesma do Classroom) e aceite os <b>9 escopos de leitura</b> (3 de identidade + 6 do Classroom).</li>
               <li>Confirme a primeira sincronização e confira se as turmas e atividades apareceram.</li>
             </ol>
-            <p className="text-sm"><b>Escopos pedidos (só leitura):</b> classroom.courses.readonly, classroom.coursework.me.readonly, classroom.courseworkmaterials.readonly, classroom.announcements.readonly, classroom.topics.readonly, classroom.student-submissions.me.readonly.</p>
+            <p className="text-sm"><b>Escopos pedidos (só leitura — 9 no total):</b> identidade: <code>openid</code>, <code>email</code>, <code>profile</code> (só para saber qual conta entrou); Classroom: classroom.courses.readonly, classroom.coursework.me.readonly, classroom.courseworkmaterials.readonly, classroom.announcements.readonly, classroom.topics.readonly, classroom.student-submissions.me.readonly.</p>
             <p className="text-sm"><b>O que o app lê:</b> turmas, atividades, materiais, avisos e suas entregas/notas. <b>O que NUNCA faz:</b> publicar, entregar ou alterar nada no Classroom.</p>
             <p className="rounded-xl bg-[#FDECEC] p-3 text-sm font-semibold text-[#8A1F22]">⚠️ Se der “acesso bloqueado” ou “app não verificado”: a conta da escola pode bloquear apps externos. Peça liberação à TI da escola ou use o modo manual por upload de arquivos.</p>
             <p className="text-sm"><b>Alternativa sem conexão:</b> modo manual — envie PDFs e fotos do caderno na Biblioteca de cada matéria.</p>
