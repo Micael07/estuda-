@@ -72,37 +72,104 @@ const AUTH_ERRORS: Record<string, string> = {
   not_configured: "As credenciais do Google ainda não foram configuradas — veja o passo a passo em Perfil → Conectar ao Classroom.",
 };
 
-/** Funde as turmas/atividades reais do Classroom no estado local (sem apagar a demonstração). */
+// IDs dos dados de demonstração (seed em src/lib/data.ts buildSeed).
+// Matérias de exemplo: bio, mat, por, his. Tudo que o app cria a partir do
+// Classroom usa os prefixos cls- (matérias), sync- (atividades) e ev-sync-
+// (eventos); o que o usuário cria manualmente nunca usa esses ids.
+const DEMO_SUBJECT_IDS = ["bio", "mat", "por", "his"];
+const DEMO_TOPIC_IDS = ["divisao", "genetica", "funcoes"];
+const DEMO_ASSIGNMENT_IDS = ["a1", "a2"];
+const DEMO_EVENT_IDS = ["e1", "e2", "e3"];
+const DEMO_INBOX_IDS = ["i1", "i2"];
+const DEMO_PLAN_IDS = ["p1", "p2", "p3", "p4", "p5", "p6"];
+const hasDemoData = (s: AppState) => s.subjects.some((x) => DEMO_SUBJECT_IDS.includes(x.id));
+
+/** Remove as 4 matérias de exemplo e TODOS os itens de exemplo ligados a
+ * elas (assuntos, atividades, eventos, avisos, arquivos e plano semanal).
+ * Preserva tudo o que for real (cls-/sync-/ev-sync-/i-sync-) e qualquer
+ * matéria/atividade criada manualmente pelo usuário. Itens sincronizados
+ * que porventura ainda apontem para uma matéria de exemplo (caso de quem
+ * sincronizou antes desta correção e renomeou a matéria) são transferidos
+ * para a primeira matéria restante, para não ficarem órfãos. */
+function removeDemoData(s: AppState): AppState {
+  const demo = new Set(DEMO_SUBJECT_IDS);
+  const remaining = s.subjects.filter((x) => !demo.has(x.id));
+  const fallbackSubject = remaining[0]?.id;
+  const reassign = (subjectId: string) =>
+    demo.has(subjectId) && fallbackSubject ? fallbackSubject : subjectId;
+  return {
+    ...s,
+    subjects: remaining,
+    topics: s.topics.filter((t) => !DEMO_TOPIC_IDS.includes(t.id) && !demo.has(t.subjectId)),
+    assignments: s.assignments
+      .filter((a) => !DEMO_ASSIGNMENT_IDS.includes(a.id) && !(demo.has(a.subjectId) && !a.id.startsWith("sync-")))
+      .map((a) => (demo.has(a.subjectId) ? { ...a, subjectId: reassign(a.subjectId) } : a)),
+    events: s.events.filter((e) => !DEMO_EVENT_IDS.includes(e.id)),
+    inbox: s.inbox
+      .filter((i) => !DEMO_INBOX_IDS.includes(i.id) && !(demo.has(i.subjectId) && !i.id.startsWith("i-sync-")))
+      .map((i) => (demo.has(i.subjectId) ? { ...i, subjectId: reassign(i.subjectId) } : i)),
+    files: s.files.filter((f) => !demo.has(f.subjectId)),
+    plan: s.plan.filter((p) => !DEMO_PLAN_IDS.includes(p.id)),
+  };
+}
+
+/** Funde as turmas/atividades reais do Classroom no estado local. Turmas
+ * reais SEMPRE ganham uma matéria nova `cls-<courseId>` — nunca reutilizam
+ * as matérias de exemplo por nome. Quem já sincronizou antes desta
+ * correção (turma real "História" caída na matéria de exemplo "his", por
+ * exemplo) tem os itens sincronizados migrados para a matéria `cls-`
+ * correspondente. Após uma sincronização com pelo menos 1 turma real, os
+ * dados de exemplo são removidos automaticamente; com 0 turmas, os
+ * exemplos ficam, para o app não ficar vazio. */
 function mergeSync(s: AppState, r: SyncResult): AppState {
   const colors = ["#1FA36B", "#1D6FF2", "#7C4DCE", "#E97A1E", "#D6336C", "#E5484D"];
   const subjects = [...s.subjects];
   const courseToSubject = new Map<string, string>();
+  // Migração (demoId -> clsId): turma real que antes caía numa matéria de
+  // exemplo de mesmo nome — os itens sync-/i-sync- dela passam para a cls-.
+  const migratedFrom = new Map<string, string>();
   r.courses.forEach((c) => {
-    const existing = subjects.find((x) => x.name.toLowerCase() === c.name.toLowerCase());
-    if (existing) { courseToSubject.set(c.id, existing.id); return; }
-    const id = `cls-${c.id}`;
-    subjects.push({ id, name: c.name, color: colors[subjects.length % colors.length], grade: null, turma: c.section || "Google Classroom", aulas: "a definir" });
-    courseToSubject.set(c.id, id);
+    const clsId = `cls-${c.id}`;
+    const existingCls = subjects.find((x) => x.id === clsId);
+    if (existingCls) { courseToSubject.set(c.id, existingCls.id); return; }
+    const demoSameName = subjects.find(
+      (x) => DEMO_SUBJECT_IDS.includes(x.id) && x.name.toLowerCase() === c.name.toLowerCase()
+    );
+    subjects.push({ id: clsId, name: c.name, color: colors[subjects.length % colors.length], grade: null, turma: c.section || "Google Classroom", aulas: "a definir" });
+    courseToSubject.set(c.id, clsId);
+    if (demoSameName) migratedFrom.set(demoSameName.id, clsId);
   });
-  const assignments = [...s.assignments];
+  const assignments = s.assignments.map((a) =>
+    a.id.startsWith("sync-") && migratedFrom.has(a.subjectId) ? { ...a, subjectId: migratedFrom.get(a.subjectId)! } : a
+  );
   const events = [...s.events];
+  const inboxBase = s.inbox.map((i) =>
+    i.id.startsWith("i-sync-") && migratedFrom.has(i.subjectId) ? { ...i, subjectId: migratedFrom.get(i.subjectId)! } : i
+  );
   r.activities.forEach((a) => {
-    if (assignments.some((x) => x.title === a.title)) return;
-    const subjectId = courseToSubject.get(a.courseId) || "bio";
+    // Deduplica só contra outras atividades sincronizadas (nunca contra os
+    // exemplos: uma atividade real pode ter o mesmo título de uma de exemplo).
+    if (assignments.some((x) => x.id === `sync-${a.id}`)) return;
+    if (assignments.some((x) => x.id.startsWith("sync-") && x.title === a.title)) return;
+    const subjectId = courseToSubject.get(a.courseId) || subjects[0]?.id || "bio";
     const dueISO = a.dueDate
       ? `${a.dueDate.year}-${String(a.dueDate.month).padStart(2, "0")}-${String(a.dueDate.day).padStart(2, "0")}`
       : dayISO(addDays(new Date(), 7));
     const dueLabel = dueISO === dayISO(new Date()) ? "hoje, 23:59" : `até ${fmtDateBR(dueISO)}`;
     assignments.push({ id: `sync-${a.id}`, subjectId, title: a.title, dueISO: `${dueISO}T23:59`, dueLabel });
-    if (!events.some((e) => e.title === a.title)) {
+    if (!events.some((e) => e.id === `ev-sync-${a.id}` || (e.id.startsWith("ev-sync-") && e.title === a.title))) {
       events.push({ id: `ev-sync-${a.id}`, title: a.title, dateISO: dueISO, time: "23:59", type: "entrega", origin: "classroom" });
     }
   });
+  const firstSubject = courseToSubject.values().next().value || subjects[0]?.id || "bio";
   const inbox = [
-    { id: `i-sync-${r.lastSync}`, subjectId: courseToSubject.values().next().value || "bio", kind: "aviso" as const, title: "Classroom sincronizado", text: `${r.totalCourses} turma(s), ${r.totalActivities} atividade(s), ${r.totalMaterials} material(is) e ${r.totalAnnouncements} aviso(s) importados do Google Classroom.`, timeISO: new Date().toISOString(), read: false },
-    ...s.inbox,
+    { id: `i-sync-${r.lastSync}`, subjectId: firstSubject, kind: "aviso" as const, title: "Classroom sincronizado", text: `${r.totalCourses} turma(s), ${r.totalActivities} atividade(s), ${r.totalMaterials} material(is) e ${r.totalAnnouncements} aviso(s) importados do Google Classroom.`, timeISO: new Date().toISOString(), read: false },
+    ...inboxBase,
   ];
-  return { ...s, subjects, assignments, events, inbox };
+  const merged: AppState = { ...s, subjects, assignments, events, inbox };
+  // Só remove os exemplos quando há turmas reais — com 0 turmas o app
+  // ficaria vazio e a demonstração continua sendo útil.
+  return r.totalCourses > 0 ? removeDemoData(merged) : merged;
 }
 
 export default function Home() {
@@ -145,9 +212,14 @@ export default function Home() {
       const result = j as SyncResult;
       setSyncInfo(result);
       try { localStorage.setItem(SYNC_KEY, JSON.stringify(result)); } catch { /* sem armazenamento */ }
+      const hadDemo = hasDemoData(state);
       update((s) => mergeSync(s, result));
       await refreshAuth();
-      say(`Sincronizado: ${result.totalCourses} turma(s), ${result.totalActivities} atividade(s) importada(s).`);
+      if (result.totalCourses > 0 && hadDemo) {
+        say("Dados de exemplo removidos — agora só as suas turmas reais do Classroom.");
+      } else {
+        say(`Sincronizado: ${result.totalCourses} turma(s), ${result.totalActivities} atividade(s) importada(s).`);
+      }
     } catch {
       say("Falha de rede ao sincronizar. Tente de novo.");
     } finally {
@@ -239,6 +311,14 @@ export default function Home() {
     setTab("inicio");
     say("Tudo apagado. Dados de demonstração recarregados.");
   };
+  // Remoção manual dos exemplos (para quem sincronizou antes da v1.2.0).
+  // NÃO é o "Apagar tudo": não toca nas turmas reais nem nos dados do usuário.
+  const removeDemo = () => {
+    if (!hasDemoData(state)) { say("Não há dados de exemplo para remover."); return; }
+    if (!window.confirm("Remover os dados de exemplo (Biologia, Matemática, Português e História de demonstração, com suas atividades e avisos de exemplo)? Suas turmas reais do Classroom e seus dados não são afetados.")) return;
+    update((s) => removeDemoData(s));
+    say("Dados de exemplo removidos — agora só as suas turmas reais do Classroom.");
+  };
 
   const onUpload = (subjectId: string, file: File | undefined) => {
     if (!file) return;
@@ -309,7 +389,7 @@ export default function Home() {
         <StudyTab state={state} update={update} topic={studyTopic} setTopic={setStudyTopic} mode={studyMode} setMode={setStudyMode} say={say} />
       )}
       {tab === "perfil" && (
-        <ProfileTab state={state} update={update} exportData={exportData} wipeAll={wipeAll} showConnect={showConnect} setShowConnect={setShowConnect}
+        <ProfileTab state={state} update={update} exportData={exportData} wipeAll={wipeAll} removeDemo={removeDemo} showConnect={showConnect} setShowConnect={setShowConnect}
           auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={doLogin} onSync={() => runSync(false)} />
       )}
 
@@ -415,7 +495,7 @@ function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, 
           <h3 className="text-base font-black">Chegou no Classroom {unread > 0 && <span className="ml-1 rounded-full bg-[#E5484D] px-2 py-0.5 text-[11px] text-white">{unread} novo(s)</span>}</h3>
           {unread > 0 && <button onClick={markAllRead} className="text-xs font-bold text-[#1D6FF2]">Marcar tudo como lido</button>}
         </div>
-        <p className="mb-2 px-1 text-[11px]" style={{ color: "var(--muted)" }}>{auth?.connected ? "Turmas reais importadas do Classroom — os exemplos continuam para estudo." : "Dados de demonstração — não são posts reais do Classroom."}</p>
+        <p className="mb-2 px-1 text-[11px]" style={{ color: "var(--muted)" }}>{auth?.connected ? "Turmas reais importadas do Classroom — após a sincronização, só ficam as suas turmas reais; os exemplos são removidos." : "Dados de demonstração — não são posts reais do Classroom."}</p>
         <div className="space-y-2">
           {state.inbox.map((item) => (
             <article key={item.id} className="card p-3" style={{ opacity: item.read ? 0.65 : 1 }}>
@@ -700,6 +780,16 @@ function StudyTab({ state, update, topic, setTopic, mode, setMode, say }: {
   const quizFor = topic === "divisao" ? QUIZ_DIVISAO : topic === "genetica" ? QUIZ_GENETICA : QUIZ_FUNCOES;
   const flashFor = topic === "divisao" ? FLASH_DIVISAO : topic === "genetica" ? FLASH_GENETICA : FLASH_FUNCOES;
   const isDivisao = topic === "divisao";
+  // Sem assuntos (ex.: dados de exemplo removidos após a sincronização e
+  // nenhuma matéria real mapeada ainda) — não quebrar a aba.
+  if (!topicObj) {
+    return (
+      <div className="space-y-3">
+        <h2 className="px-1 text-lg font-black">Estudar</h2>
+        <p className="card p-4 text-sm leading-relaxed">Nenhum assunto mapeado ainda. Suas turmas reais já estão em <b>Matérias</b> — os quizzes e flashcards de exemplo saíram junto com os dados de demonstração.</p>
+      </div>
+    );
+  }
   return (
     <div className="space-y-3">
       <h2 className="px-1 text-lg font-black">Estudar</h2>
@@ -931,9 +1021,9 @@ function Tutor() {
 }
 
 /* ---------------- Perfil ---------------- */
-function ProfileTab({ state, update, exportData, wipeAll, showConnect, setShowConnect, auth, syncing, syncInfo, onLogin, onSync }: {
+function ProfileTab({ state, update, exportData, wipeAll, removeDemo, showConnect, setShowConnect, auth, syncing, syncInfo, onLogin, onSync }: {
   state: AppState; update: (fn: (s: AppState) => AppState) => void;
-  exportData: () => void; wipeAll: () => void; showConnect: boolean; setShowConnect: (v: boolean) => void;
+  exportData: () => void; wipeAll: () => void; removeDemo: () => void; showConnect: boolean; setShowConnect: (v: boolean) => void;
   auth: AuthStatus | null; syncing: boolean; syncInfo: SyncResult | null;
   onLogin: () => void; onSync: () => void;
 }) {
@@ -1025,6 +1115,12 @@ function ProfileTab({ state, update, exportData, wipeAll, showConnect, setShowCo
       <section className="card space-y-2 p-4">
         <h3 className="text-base font-black">Seus dados</h3>
         <button onClick={exportData} className="w-full rounded-full border px-4 py-2.5 text-sm font-bold" style={{ borderColor: "var(--border)" }}>⬇️ Exportar dados (JSON)</button>
+        {hasDemoData(state) && (
+          <>
+            <button onClick={removeDemo} className="w-full rounded-full border px-4 py-2.5 text-sm font-bold" style={{ borderColor: "var(--border)" }}>🧹 Remover dados de exemplo</button>
+            <p className="text-xs" style={{ color: "var(--muted)" }}>Remove só as matérias de demonstração (Biologia, Matemática, Português e História de exemplo) e seus itens. Suas turmas reais do Classroom e seus dados não são afetados. Após a sincronização, os exemplos já saem sozinhos.</p>
+          </>
+        )}
         <button onClick={wipeAll} className="w-full rounded-full bg-[#FDECEC] px-4 py-2.5 text-sm font-black text-[#E5484D]">🗑️ Apagar tudo</button>
         <p className="text-xs" style={{ color: "var(--muted)" }}>Apagar tudo remove os dados deste aparelho (localStorage) e recarrega a demonstração. Nada é enviado ao Classroom.</p>
       </section>
@@ -1032,7 +1128,7 @@ function ProfileTab({ state, update, exportData, wipeAll, showConnect, setShowCo
       <section className="card p-4">
         <h3 className="text-base font-black">Sobre e privacidade</h3>
         <p className="mt-1 text-sm leading-relaxed">Estuda+ só lê o Classroom — nunca publica, entrega ou altera nada em seu nome. Escopos de leitura apenas. Em modo demonstração, nenhum dado sai do seu aparelho.</p>
-        <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Versão 1.1.0 · Produção (Next.js) · PWA instalável · Login Google (só Classroom)</p>
+        <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Versão 1.2.0 · Produção (Next.js) · PWA instalável · Login Google (só Classroom)</p>
       </section>
     </div>
   );
