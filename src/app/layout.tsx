@@ -12,7 +12,7 @@ const nunito = Nunito({
 export const metadata: Metadata = {
   title: "Estuda+ — Assistente de estudos",
   description:
-    "Assistente de estudos do Google Classroom: agenda, quiz, flashcards, simulado e progresso por matéria. Modo demonstração — sincronização real não ativa.",
+    "Assistente de estudos do Google Classroom: agenda, quiz, flashcards, simulado e progresso por matéria.",
   manifest: "/manifest.webmanifest",
   appleWebApp: { capable: true, title: "Estuda+", statusBarStyle: "default" },
 };
@@ -20,7 +20,6 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  maximumScale: 1,
   themeColor: "#1D6FF2",
 };
 

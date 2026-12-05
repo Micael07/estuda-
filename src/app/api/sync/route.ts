@@ -17,7 +17,6 @@ export async function GET() {
       email: session.email,
       lastSync: session.lastSync,
       syncSummary: session.syncSummary,
-      intervalMinutes: Number(process.env.SYNC_INTERVAL_MINUTES || 15),
       message: `Conectado como ${session.email}. Última sincronização: ${session.lastSync || "ainda não sincronizado"}.`,
     });
   }
@@ -26,9 +25,8 @@ export async function GET() {
     connected: false,
     email: null,
     lastSync: null,
-    intervalMinutes: Number(process.env.SYNC_INTERVAL_MINUTES || 15),
     message: googleConfigured()
-      ? "Credenciais do Google configuradas, mas nenhum login foi feito ainda. Entre com a conta da escola (botão Entrar, na tela Início)."
+      ? "Credenciais do Google configuradas, mas nenhum login foi feito ainda. Entre com a conta Google (botão Entrar, na tela Início)."
       : "Modo demonstração — sincronização real não ativa. Nenhuma credencial do Google foi configurada.",
   });
 }
@@ -42,6 +40,63 @@ interface SyncActivity {
   maxPoints: number | null;
 }
 
+interface SyncItem {
+  id: string;
+  courseId: string;
+  courseName: string;
+  title: string;
+  text: string;
+  updateTime: string | null;
+  alternateLink: string | null;
+}
+
+const PAGE_SIZE = 100;
+const MAX_PAGES = 20; // teto de segurança contra loops infinitos
+
+/** Busca todas as páginas de um endpoint do Classroom (nextPageToken).
+ * Devolve os itens da chave indicada e se o teto de páginas foi atingido
+ * (nesse caso o resumo avisa que pode haver mais itens). */
+async function classroomGetAll(
+  basePath: string,
+  key: string,
+  session: Parameters<typeof classroomGet>[1]
+): Promise<{ items: Record<string, unknown>[]; truncated: boolean }> {
+  const items: Record<string, unknown>[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const sep = basePath.includes("?") ? "&" : "?";
+    const path = `${basePath}${sep}pageSize=${PAGE_SIZE}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
+    const res = await classroomGet(path, session);
+    if (!res.ok) throw new Error(`classroom_${res.status}`);
+    const list = ((res.data[key] as unknown[]) || []) as Record<string, unknown>[];
+    items.push(...list);
+    const next = res.data.nextPageToken;
+    if (typeof next === "string" && next) { pageToken = next; continue; }
+    return { items, truncated: false };
+  }
+  return { items, truncated: true };
+}
+
+function textOf(item: Record<string, unknown>): string {
+  const t = item.text ?? item.description ?? "";
+  return typeof t === "string" ? t : "";
+}
+
+function firstLink(item: Record<string, unknown>): string | null {
+  const mats = item.materials;
+  if (Array.isArray(mats)) {
+    for (const m of mats) {
+      const mat = m as Record<string, unknown>;
+      const link = mat.link as Record<string, unknown> | undefined;
+      if (link && typeof link.url === "string") return link.url;
+      const drive = mat.driveFile as Record<string, unknown> | undefined;
+      const alt = drive?.driveFile as Record<string, unknown> | undefined;
+      if (alt && typeof alt.alternateLink === "string") return alt.alternateLink;
+    }
+  }
+  return null;
+}
+
 // POST /api/sync — executa a sincronização REAL com o Classroom.
 // Exige login (sessão com tokens). Lê turmas ativas e, em cada uma,
 // atividades, materiais e avisos — somente leitura. Sem sessão ou sem
@@ -53,7 +108,7 @@ export async function POST() {
       {
         error: "not_logged_in",
         message:
-          "Faça login primeiro: toque em “Entrar com a conta Google (escola)” na tela Início e escolha a conta da escola.",
+          "Faça login primeiro: toque em “Entrar com a conta Google” na tela Início e escolha a conta do Classroom.",
       },
       { status: 401 }
     );
@@ -70,7 +125,7 @@ export async function POST() {
         {
           error: "no_refresh_token",
           message:
-            "A sessão expirou e não há refresh token salvo. Entre de novo com a conta Google da escola.",
+            "A sessão expirou e não há refresh token salvo. Entre de novo com a conta Google.",
         },
         { status: 401 }
       );
@@ -79,32 +134,32 @@ export async function POST() {
       {
         error: "token_refresh_failed",
         message:
-          "Não foi possível renovar o acesso ao Google (o token pode ter sido revogado). Entre de novo com a conta Google da escola.",
+          "Não foi possível renovar o acesso ao Google (o token pode ter sido revogado). Entre de novo com a conta Google.",
       },
       { status: 401 }
     );
   }
 
-  const coursesRes = await classroomGet(
-    "/courses?pageSize=100&courseStates=ACTIVE",
-    working
-  );
-  if (!coursesRes.ok) {
-    if (coursesRes.status === 403) {
+  let coursesPage: { items: Record<string, unknown>[]; truncated: boolean };
+  try {
+    coursesPage = await classroomGetAll("/courses?courseStates=ACTIVE", "courses", working);
+  } catch (e) {
+    const status = Number(String(e).match(/classroom_(\d+)/)?.[1] || 502);
+    if (status === 403) {
       return NextResponse.json(
         {
           error: "school_blocked",
           message:
-            "A conta da escola bloqueou o acesso do Estuda+ ao Classroom (erro 403 do Google). Peça à TI da escola para liberar apps externos / o acesso à Classroom API para a sua conta, ou continue no modo manual por upload de arquivos.",
+            "O Google recusou o acesso (403) — confira se a conta é a mesma do Classroom. Se o acesso continuar bloqueado, peça liberação para apps externos ou continue no modo manual por upload de arquivos.",
         },
         { status: 403 }
       );
     }
-    if (coursesRes.status === 401) {
+    if (status === 401) {
       return NextResponse.json(
         {
           error: "unauthorized",
-          message: "O Google recusou o token. Entre de novo com a conta Google da escola.",
+          message: "O Google recusou o token. Entre de novo com a conta Google.",
         },
         { status: 401 }
       );
@@ -112,69 +167,85 @@ export async function POST() {
     return NextResponse.json(
       {
         error: "classroom_fetch_failed",
-        message: `O Google Classroom devolveu erro ${coursesRes.status}. Tente sincronizar de novo em alguns minutos.`,
+        message: `O Google Classroom devolveu erro ${status}. Tente sincronizar de novo em alguns minutos.`,
       },
       { status: 502 }
     );
   }
 
-  const courses = ((coursesRes.data.courses as unknown[]) || []) as Array<{
+  const courses = coursesPage.items as unknown as Array<{
     id: string;
     name: string;
     section?: string;
   }>;
   const activities: SyncActivity[] = [];
-  let totalMaterials = 0;
-  let totalAnnouncements = 0;
+  const materials: SyncItem[] = [];
+  const announcements: SyncItem[] = [];
+  let truncated = coursesPage.truncated;
+  const failedCourses: string[] = [];
 
   await Promise.all(
     courses.map(async (course) => {
       try {
         const [cw, mat, ann] = await Promise.all([
-          classroomGet(
-            `/courses/${course.id}/courseWork?pageSize=50`,
-            working
-          ),
-          classroomGet(
-            `/courses/${course.id}/courseWorkMaterial?pageSize=50`,
-            working
-          ),
-          classroomGet(
-            `/courses/${course.id}/announcements?pageSize=50`,
-            working
-          ),
+          classroomGetAll(`/courses/${encodeURIComponent(course.id)}/courseWork`, "courseWork", working),
+          classroomGetAll(`/courses/${encodeURIComponent(course.id)}/courseWorkMaterial`, "courseWorkMaterial", working),
+          classroomGetAll(`/courses/${encodeURIComponent(course.id)}/announcements`, "announcements", working),
         ]);
-        const work = ((cw.data.courseWork as unknown[]) || []) as Array<{
-          id: string;
-          title: string;
-          dueDate?: { year: number; month: number; day: number };
-          maxPoints?: number;
-        }>;
-        work.forEach((w) =>
+        if (cw.truncated || mat.truncated || ann.truncated) truncated = true;
+        cw.items.forEach((w) => {
+          const work = w as unknown as {
+            id: string;
+            title: string;
+            dueDate?: { year: number; month: number; day: number };
+            maxPoints?: number;
+          };
           activities.push({
-            id: String(w.id),
+            id: String(work.id),
             courseId: String(course.id),
             courseName: String(course.name),
-            title: String(w.title || "Atividade sem título"),
-            dueDate: w.dueDate
+            title: String(work.title || "Atividade sem título"),
+            dueDate: work.dueDate
               ? {
-                  year: Number(w.dueDate.year),
-                  month: Number(w.dueDate.month),
-                  day: Number(w.dueDate.day),
+                  year: Number(work.dueDate.year),
+                  month: Number(work.dueDate.month),
+                  day: Number(work.dueDate.day),
                 }
               : null,
             maxPoints:
-              w.maxPoints === undefined ? null : Number(w.maxPoints),
-          })
-        );
-        totalMaterials += (
-          (mat.data.courseWorkMaterial as unknown[]) || []
-        ).length;
-        totalAnnouncements += (
-          (ann.data.announcements as unknown[]) || []
-        ).length;
+              work.maxPoints === undefined ? null : Number(work.maxPoints),
+          });
+        });
+        mat.items.forEach((m) => {
+          const item = m as Record<string, unknown>;
+          materials.push({
+            id: String(item.id),
+            courseId: String(course.id),
+            courseName: String(course.name),
+            title: String(item.title || "Material sem título"),
+            text: textOf(item),
+            updateTime: typeof item.updateTime === "string" ? item.updateTime : null,
+            alternateLink:
+              typeof item.alternateLink === "string" ? item.alternateLink : firstLink(item),
+          });
+        });
+        ann.items.forEach((a) => {
+          const item = a as Record<string, unknown>;
+          announcements.push({
+            id: String(item.id),
+            courseId: String(course.id),
+            courseName: String(course.name),
+            title: String(item.text ? String(item.text).split("\n")[0].slice(0, 80) : "Aviso sem título"),
+            text: textOf(item),
+            updateTime: typeof item.updateTime === "string" ? item.updateTime : null,
+            alternateLink:
+              typeof item.alternateLink === "string" ? item.alternateLink : null,
+          });
+        });
       } catch {
-        // Uma turma com erro não cancela a sincronização das outras.
+        // Uma turma com erro não cancela a sincronização das outras,
+        // mas o resumo sinaliza quais turmas falharam.
+        failedCourses.push(String(course.name));
       }
     })
   );
@@ -183,14 +254,28 @@ export async function POST() {
   const syncSummary = {
     courses: courses.length,
     activities: activities.length,
-    materials: totalMaterials,
-    announcements: totalAnnouncements,
+    materials: materials.length,
+    announcements: announcements.length,
   };
   await setSessionCookie({ ...working, lastSync, syncSummary });
 
+  const parts = [
+    `${courses.length} turma(s)`,
+    `${activities.length} atividade(s)`,
+    `${materials.length} material(is)`,
+    `${announcements.length} aviso(s)`,
+  ];
+  let message = `Sincronizado: ${parts.join(", ")} importados do Google Classroom.`;
+  if (truncated) {
+    message += " Atenção: o limite de páginas foi atingido — pode haver mais itens no Classroom que não foram importados.";
+  }
+  if (failedCourses.length > 0) {
+    message += ` Não foi possível ler: ${failedCourses.join(", ")}.`;
+  }
+
   return NextResponse.json({
     ok: true,
-    message: `Sincronizado: ${courses.length} turma(s), ${activities.length} atividade(s), ${totalMaterials} material(is) e ${totalAnnouncements} aviso(s).`,
+    message,
     courses: courses.map((c) => ({
       id: String(c.id),
       name: String(c.name),
@@ -198,9 +283,13 @@ export async function POST() {
     })),
     totalCourses: courses.length,
     totalActivities: activities.length,
-    totalMaterials,
-    totalAnnouncements,
+    totalMaterials: materials.length,
+    totalAnnouncements: announcements.length,
     activities,
+    materials,
+    announcements,
+    truncated,
+    failedCourses,
     lastSync,
   });
 }

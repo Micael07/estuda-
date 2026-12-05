@@ -27,7 +27,8 @@ export interface Assignment {
   id: string;
   subjectId: string;
   title: string;
-  dueISO: string; // data/hora
+  // null = sem prazo definido (nunca inventar prazo). dueLabel explica isso.
+  dueISO: string | null; // data/hora
   dueLabel: string;
 }
 export interface InboxItem {
@@ -38,6 +39,8 @@ export interface InboxItem {
   text: string;
   timeISO: string;
   read: boolean;
+  // Link original no Classroom (material/aviso), quando existir.
+  link?: string;
   suggestion?: { title: string; dateISO: string; detail: string };
 }
 export interface CalEvent {
@@ -92,7 +95,10 @@ export interface AppState {
   plan: PlanItem[];
   files: UserFile[];
   dark: boolean;
-  streak: string[]; // yyyy-mm-dd, últimos 4 dias até hoje
+  streak: string[]; // legado: dias do seed de demonstração (não usar p/ exibir)
+  // Dias reais de uso (yyyy-mm-dd): plano concluído ou quiz finalizado.
+  // A sequência exibida é calculada a partir daqui + plano concluído.
+  activityDays: string[];
   dailySummaryTime: string;
   quizBest: Record<string, number>;
 }
@@ -197,6 +203,7 @@ export function buildSeed(now = new Date()): AppState {
     files: [],
     dark: false,
     streak,
+    activityDays: [],
     dailySummaryTime: "07:00",
     quizBest: {},
   };

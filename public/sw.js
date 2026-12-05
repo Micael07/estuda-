@@ -1,6 +1,6 @@
 // Estuda+ — service worker básico (cache de app shell). Registrado só em produção.
-const CACHE = "estuda-plus-v1";
-const CORE = ["/", "/manifest.webmanifest", "/icon.svg"];
+const CACHE = "estuda-plus-v1.3.0";
+const CORE = ["/", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -20,6 +20,9 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
+  // Nunca cachear chamadas de API (ex.: /api/auth/status, /api/sync).
+  const url = new URL(event.request.url);
+  if (url.pathname.startsWith("/api/")) return;
   event.respondWith(
     fetch(event.request)
       .then((res) => {

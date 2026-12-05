@@ -6,13 +6,26 @@ import { getSession, classroomGet } from "@/lib/session";
 export async function GET() {
   const session = await getSession();
   if (session) {
-    const res = await classroomGet(
-      "/courses?pageSize=100&courseStates=ACTIVE",
-      session
-    );
+    // Paginação com nextPageToken (sem truncar em 100 turmas em silêncio).
+    const all: unknown[] = [];
+    let pageToken: string | undefined;
+    let truncated = false;
+    let res = await classroomGet("/courses?pageSize=100&courseStates=ACTIVE", session);
+    for (let page = 0; page < 20 && res.ok; page++) {
+      all.push(...(((res.data.courses as unknown[]) || []) as unknown[]));
+      const next = res.data.nextPageToken;
+      if (typeof next !== "string" || !next) break;
+      if (page === 19) { truncated = true; break; }
+      pageToken = next;
+      res = await classroomGet(
+        `/courses?pageSize=100&courseStates=ACTIVE&pageToken=${encodeURIComponent(pageToken)}`,
+        session
+      );
+    }
     if (res.ok) {
       return NextResponse.json({
-        courses: ((res.data.courses as unknown[]) || []).map((c) => {
+        truncated,
+        courses: (all as unknown[]).map((c) => {
           const course = c as Record<string, unknown>;
           return {
             id: String(course.id),
@@ -31,7 +44,7 @@ export async function GET() {
         {
           error: "school_blocked",
           message:
-            "A conta da escola bloqueou o acesso do Estuda+ ao Classroom (erro 403). Peça liberação à TI da escola ou use o modo manual por upload.",
+            "O Google recusou o acesso (403) — confira se a conta é a mesma do Classroom. Se continuar bloqueado, peça liberação para apps externos ou use o modo manual por upload.",
         },
         { status: 403 }
       );
@@ -48,7 +61,7 @@ export async function GET() {
     {
       error: "classroom_demo_mode",
       message:
-        "Modo demonstração — sincronização real não ativa. Entre com a conta Google da escola (botão Entrar, na tela Início) para listar as turmas reais.",
+        "Modo demonstração — sincronização real não ativa. Entre com a conta Google (botão Entrar, na tela Início) para listar as turmas reais.",
       expectedFormat: {
         courses: [
           {

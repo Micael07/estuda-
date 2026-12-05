@@ -4,22 +4,14 @@ import { NextResponse } from "next/server";
 import { OAUTH_SCOPES } from "@/lib/data";
 
 // GET /api/auth/google — inicia o fluxo OAuth 2.0 do Google (somente leitura).
-// Sem credenciais configuradas, retorna 503 explicativo em JSON — o botão
-// "Entrar" do app consulta /api/auth/status antes e, nesse caso, abre a
-// tela de conexão com o passo a passo em vez de mostrar o erro seco.
-export async function GET() {
+// Sem credenciais configuradas, redireciona para a tela de conexão com o
+// passo a passo (/?auth=error&reason=not_configured) em vez de devolver
+// JSON seco — o app abre Perfil → Conectar ao Classroom nesse caso.
+export async function GET(req: Request) {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const redirectUri = process.env.GOOGLE_REDIRECT_URI;
   if (!clientId || !redirectUri) {
-    return NextResponse.json(
-      {
-        error: "google_oauth_not_configured",
-        message:
-          "A conexão com o Google ainda não foi configurada. Configure GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET e GOOGLE_REDIRECT_URI no Vercel (projeto estuda- → Settings → Environment Variables) — passo a passo em COMO_SINCRONIZAR_CLASSROOM.md e na tela Conectar ao Classroom, em Perfil. O app continua em modo demonstração.",
-        docs: "https://console.cloud.google.com/apis/credentials",
-      },
-      { status: 503 }
-    );
+    return NextResponse.redirect(new URL("/?auth=error&reason=not_configured", req.url));
   }
   // Parâmetro state anti-CSRF, guardado em cookie httpOnly por 10 minutos.
   const state = randomBytes(16).toString("hex");

@@ -13,8 +13,8 @@
 ## Antes de começar: o que você vai precisar
 
 - Uma conta Google com acesso ao Google Cloud (pode ser a sua conta pessoal;
-  a conta da **escola** só entra no passo 7, na hora de entrar no app).
-- O e-mail da **conta da escola** — a mesma que você usa no Google Classroom.
+  a conta **Google** só entra no passo 7, na hora de entrar no app).
+- O e-mail da **conta Google** — a mesma que você usa no Google Classroom.
 - Acesso ao projeto no Vercel chamado **estuda-** (para colocar as variáveis).
 
 ## O que o app lê — e o que ele NUNCA faz
@@ -88,7 +88,7 @@ nome de nenhum professor ou aluno. Não há nenhum escopo de escrita.
    (Sem os 3 de identidade, o login falha no final — o Google não devolve
    o e-mail da conta.)
 6. Na tela **Usuários de teste**, clique em **Adicionar usuários** e
-   cadastre **o e-mail da sua conta da escola** — a mesma que você usa no
+   cadastre **o e-mail da sua conta Google** — a mesma que você usa no
    Classroom. Depois clique em **Salvar**.
 
 > **Por que o modo de teste dispensa a verificação do Google?**
@@ -130,16 +130,14 @@ nome de nenhum professor ou aluno. Não há nenhum escopo de escrita.
 | `GOOGLE_CLIENT_ID` | o ID do cliente do passo 4 |
 | `GOOGLE_CLIENT_SECRET` | a chave secreta do passo 4 |
 | `GOOGLE_REDIRECT_URI` | `https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback` |
-| `NEXTAUTH_URL` | `https://estuda-micaelmarques380-3161s-projects.vercel.app` |
 | `ENCRYPTION_KEY` | o valor gerado no passo 4, item 8 |
-| `SYNC_INTERVAL_MINUTES` | `15` |
 
 4. **Supabase (opcional):** sem ele, a sua sessão fica guardada com
    segurança no cookie do navegador e tudo funciona. Com ele, o refresh
    token cifrado também fica salvo na nuvem e a sessão sobrevive à troca
    de aparelho. Se quiser, crie o projeto no Supabase, rode o arquivo
    `supabase/schema.sql` no SQL Editor e preencha também:
-   `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`.
+   `SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY` (opcional, pendente de propósito).
 
 > Nunca coloque valores reais de segredos dentro do repositório ou no
 > `.env.example` — só no Vercel (e, para testar no computador, no
@@ -154,12 +152,12 @@ Variáveis novas só valem depois de um novo deploy:
 3. Aguarde ficar **Ready**. Se preferir, qualquer push novo na branch
    `main` do repositório também gera um deploy automático.
 
-## Passo 7 — Entrar com a conta da escola no app
+## Passo 7 — Entrar com a conta Google no app
 
 1. Abra https://estuda-micaelmarques380-3161s-projects.vercel.app/
-2. Na tela **Início**, no topo, toque em **Entrar com a conta Google (escola)**.
-3. Escolha a **conta da escola** — a mesma do Classroom. Se aparecer outra
-   conta, toque em "Usar outra conta" e digite o e-mail da escola.
+2. Na tela **Início**, no topo, toque em **Entrar com a conta Google**.
+3. Escolha a **conta do Classroom** — a mesma que abre suas turmas em classroom.google.com. Se aparecer outra
+   conta, toque em "Usar outra conta" e digite o e-mail da conta Google.
 4. O Google vai mostrar a tela de permissão. Confira que os escopos são
    **os 9 de leitura (3 de identidade + 6 do Classroom)** listados acima e toque em
    **Permitir**. (Se aparecer "O Google não verificou este app", toque em
@@ -169,7 +167,7 @@ Variáveis novas só valem depois de um novo deploy:
    **"Sincronizado: X turma(s), Y atividade(s) importada(s)."**
 6. Confira em **Matérias** se as suas turmas apareceram e, em **Agenda**,
    se os prazos entraram. O selo no topo passa a mostrar
-   **"Conectado como seu@email.da.escola"**.
+   **"Conectado como seu@email"**.
 
 ## Passo 8 — Confirmar a primeira sincronização
 
@@ -190,11 +188,11 @@ Variáveis novas só valem depois de um novo deploy:
 ## Checklist — está pronto quando...
 
 - [ ] Projeto criado no Google Cloud e só a Classroom API ativada.
-- [ ] Tela de consentimento em modo de teste, com o e-mail da escola como usuário de teste.
+- [ ] Tela de consentimento em modo de teste, com o e-mail da conta Google como usuário de teste.
 - [ ] Os 9 escopos (3 de identidade + 6 do Classroom) adicionados em Google Auth Platform → Acesso a dados.
 - [ ] Credenciais de Aplicativo da Web criadas, com a origem e o redirect exatos.
 - [ ] Variáveis no Vercel (Production) preenchidas e redeploy feito (Ready).
-- [ ] Login feito no app com a conta da escola, escopos de leitura aceitos.
+- [ ] Login feito no app com a conta Google, escopos de leitura aceitos.
 - [ ] Selo "Conectado como ..." visível e turmas/atividades conferidas.
 
 ## Se der errado
@@ -202,12 +200,12 @@ Variáveis novas só valem depois de um novo deploy:
 | Erro / sintoma | O que significa e o que fazer |
 |---|---|
 | **"Não foi possível ler o e-mail da conta Google"** | Os escopos de identidade (`openid`, `email`, `profile`) não estão em **Acesso a dados** no Google Cloud, e as 2 reservas do app (perfil do Classroom e `id_token`) também não devolveram o e-mail. Adicione os 3 escopos em Google Auth Platform → Acesso a dados, salve e entre de novo. |
-| **"Acesso bloqueado" / erro 403 ao sincronizar** | A conta da escola bloqueou apps externos. Peça à TI da escola para liberar o acesso à Classroom API / apps de terceiros para a sua conta. Enquanto isso, continue no modo manual por upload de arquivos. |
+| **"Acesso bloqueado" / erro 403 ao sincronizar** | O Google recusou o acesso (403) — confira se a conta é a mesma do Classroom. Se continuar bloqueado, peça liberação para apps externos. Enquanto isso, continue no modo manual por upload de arquivos. |
 | **"O Google não verificou este app"** | Normal em modo de teste. Toque em **Avançado → Acessar** (o app é seu, com a sua conta). Só continue se for o seu projeto `estuda-plus`. |
 | **"redirect_uri_mismatch" (erro 400)** | A URI de redirecionamento no Google Cloud não é idêntica à do app. Confira o passo 4, item 6, caractere por caractere, e confira a variável `GOOGLE_REDIRECT_URI` no Vercel. |
 | **"invalid_grant" ao entrar de novo** | O token antigo foi revogado. Toque em **Sair** no app e entre de novo. |
 | **O botão Entrar abre o passo a passo, não o Google** | As credenciais ainda não estão no Vercel ou o redeploy não foi feito. Revise o passo 5 e faça o passo 6. |
-| **"Sincronizado: 0 turmas"** | A conta que entrou não tem turmas ativas no Classroom, ou entrou com a conta errada. Saia e entre com a conta da escola. |
+| **"Sincronizado: 0 turmas"** | A conta que entrou não tem turmas ativas no Classroom, ou entrou com a conta errada. Saia e entre com a conta do Classroom. |
 | **Login feito, mas depois de 1 hora pede login de novo** | O refresh token não foi salvo (o Google só o devolve no primeiro consentimento). Toque em **Sair**, entre de novo e aceite as permissões. |
 | **"ENCRYPTION_KEY inválida"** | A chave no Vercel não é base64 de 32 bytes. Gere outra com o comando do passo 4, item 8, e faça redeploy. |
 
@@ -231,11 +229,11 @@ na nuvem e para a base de conhecimento com busca semântica (fases 3 e 4).
 **O app vai entregar atividades por mim?**
 Não. Ele só lê. Nada é publicado, entregue ou alterado no Classroom.
 
-**E se a escola bloquear?**
+**E se o Google recusar o acesso (403)?**
 O app continua funcionando em modo manual: você envia PDFs e fotos do
 caderno na Biblioteca de cada matéria e usa quiz, flashcards e simulado
 normalmente. Peça a liberação à TI quando puder.
 
-**Posso usar outra conta Google que não a da escola?**
-Só a conta da escola vê as turmas do Classroom. Com outra conta, a
+**Posso usar outra conta Google que não a do Classroom?**
+Só a conta do Classroom vê as turmas do Classroom. Com outra conta, a
 sincronização volta com 0 turmas.

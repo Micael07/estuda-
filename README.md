@@ -90,17 +90,17 @@ O login pede **os 9 escopos (3 de identidade + 6 do Classroom)**; Drive e Calend
 2. Tela de consentimento OAuth: app em **modo de teste**, cadastrar o e-mail do aluno como usuário de teste (dispensa a verificação do Google para uso pessoal) e, em **Google Auth Platform → Acesso a dados**, adicionar os escopos de identidade `openid`, `email` e `profile` junto com os 6 do Classroom (9 no total — sem os 3 de identidade o login falha, pois o Google não devolve o e-mail).
 3. Criar credenciais OAuth 2.0 (Aplicativo da Web) com origem autorizada `https://estuda-micaelmarques380-3161s-projects.vercel.app` e redirecionamento `https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback`.
 4. (Opcional) Pub/Sub: criar tópico e registrar push notifications do Classroom; manter o polling de 15 min como garantia.
-5. Variáveis de ambiente no Vercel (projeto `estuda-`, Production): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `NEXTAUTH_URL`, `ENCRYPTION_KEY`, `SYNC_INTERVAL_MINUTES=15` — e, se quiser persistência em nuvem, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`. Depois, redeploy.
+5. Variáveis de ambiente no Vercel (projeto `estuda-`, Production): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `ENCRYPTION_KEY`. Não configure `NEXTAUTH_URL`, `AI_PROVIDER` nem `AI_API_KEY` — não há NextAuth nem provedor de IA neste app. O Supabase é opcional e fica pendente de propósito (ver seção 8). Depois, redeploy.
 
 ## 6b. Login — como funciona (v1.1.0)
 
-- **Botão visível:** "Entrar com a conta Google (escola)" no topo da tela **Início** e em **Perfil**, com o selo de status sempre visível: "Não conectado — modo demonstração" ou "Conectado como \<email\> — sincronizado há X".
+- **Botão visível:** "Entrar com a conta Google" no topo da tela **Início** e em **Perfil**, com o selo de status sempre visível: "Não conectado — modo demonstração" ou "Conectado como \<email\> — sincronizado há X".
 - **Sessão:** após o callback do Google, o code é trocado por tokens; o e-mail da conta é obtido em 3 tentativas (userinfo → perfil do Classroom `userProfiles/me` → e-mail do `id_token`); o refresh token é cifrado (AES-256-GCM, `ENCRYPTION_KEY`) e guardado num cookie httpOnly seguro. Quando o Supabase está configurado, o refresh token cifrado também é salvo em `User.google_refresh_token_encrypted`. Rotas: `/api/auth/google` (início, com `state` anti-CSRF), `/api/auth/google/callback`, `/api/auth/status` (conectado/e-mail/última sync) e `/api/auth/logout` (apaga a sessão).
 - **Sem credenciais:** o botão Entrar não mostra erro seco — abre a tela de conexão com o passo a passo. `/api/auth/google` sem credenciais responde 503 explicativo.
 - **Primeira sincronização:** após o login, o app dispara `POST /api/sync` e mostra "Sincronizando turmas..." e depois "X turmas, Y atividades importadas". As turmas reais sempre ganham matérias novas `cls-<courseId>` (nunca reutilizam as de exemplo por nome).
 - **Modo demonstração:** o app nunca trava sem credenciais nem sem login.
 
-- A conta da escola pode bloquear apps externos — testar o login no primeiro dia; se bloquear, pedir liberação à TI ou usar o modo manual por upload.
+- O Google pode recusar o acesso (403) se a conta não for a mesma do Classroom — testar o login no primeiro dia; se bloquear, pedir liberação à TI ou usar o modo manual por upload.
 - Escopos do Classroom/Drive exigem verificação do Google para uso público; uso pessoal fica em modo de teste.
 - Pub/Sub não cobre todo tipo de publicação — polling obrigatório.
 - OCR erra em PDFs escaneados/fotos — mostrar o trecho de origem para conferir.
@@ -125,7 +125,7 @@ O login pede **os 9 escopos (3 de identidade + 6 do Classroom)**; Drive e Calend
 - Credenciais Google Cloud + tela de consentimento em modo de teste (usuário de teste cadastrado).
 - Projeto Supabase (Postgres + pgvector + Storage) e deploy Next.js.
 - Verificação do Google (só se for uso público).
-- Testar se a conta da escola bloqueia apps externos.
+- Testar se o acesso for recusado pelo Google (403).
 - Nada disso bloqueia o uso imediato do app em modo demonstração/manual.
 
 ---
@@ -160,10 +160,10 @@ Visual: fonte Nunito auto-hospedada via `next/font` (nenhuma fonte externa), fun
 1. **Google Cloud:** crie um projeto; ative **apenas a Classroom API** (Drive API opcional, só para anexos).
 2. **Tela de consentimento OAuth:** app em **modo de teste**; cadastre o e-mail do aluno como **usuário de teste** (dispensa a verificação do Google para uso pessoal) e, em **Google Auth Platform → Acesso a dados**, adicione os escopos de identidade `openid`, `email` e `profile` junto com os 6 do Classroom.
 3. **Credenciais:** OAuth 2.0 (Aplicativo da Web) com origem `https://estuda-micaelmarques380-3161s-projects.vercel.app` e redirecionamento `https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback`.
-4. **Variáveis no Vercel** (projeto `estuda-`, Production): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `NEXTAUTH_URL`, `ENCRYPTION_KEY` (32 bytes em base64: `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`), `SYNC_INTERVAL_MINUTES=15`. Depois, **redeploy**.
-5. **Supabase (opcional):** crie um projeto, rode `supabase/schema.sql` no SQL Editor (Postgres + pgvector, RLS por `auth.uid()`), e preencha `SUPABASE_URL`, `SUPABASE_ANON_KEY` e `SUPABASE_SERVICE_ROLE_KEY`. Sem ele, a sessão fica no cookie seguro e a sincronização funciona do mesmo jeito.
-6. **Conectar:** no app, toque em **Entrar com a conta Google (escola)** na tela Início, escolha a conta da escola e aceite somente os escopos de leitura. A primeira sincronização roda sozinha e mostra quantas turmas e atividades foram importadas.
-7. **Risco conhecido:** a conta da escola pode bloquear apps externos — teste o login no primeiro dia; se bloquear, peça liberação à TI ou use o modo manual por upload.
+4. **Variáveis no Vercel** (projeto `estuda-`, Production): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `ENCRYPTION_KEY` (32 bytes em base64: `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`). Depois, **redeploy**.
+5. **Supabase (opcional, pendente de propósito):** não configurado — a sessão fica no cookie seguro e a sincronização funciona do mesmo jeito. Se um dia for ativado, crie um projeto, rode `supabase/schema.sql` no SQL Editor e preencha `SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY`.
+6. **Conectar:** no app, toque em **Entrar com a conta Google** na tela Início, escolha a conta do Classroom e aceite somente os escopos de leitura. A primeira sincronização roda sozinha e mostra quantas turmas e atividades foram importadas.
+7. **Risco conhecido:** o Google pode recusar o acesso (403) — teste o login no primeiro dia; se bloquear, confira se a conta é a mesma do Classroom ou use o modo manual por upload.
 
 Escopos pedidos no login (somente leitura — 9 no total: 3 de identidade + 6 do Classroom): `openid`, `email`, `profile`, `classroom.courses.readonly`, `classroom.coursework.me.readonly`, `classroom.courseworkmaterials.readonly`, `classroom.announcements.readonly`, `classroom.topics.readonly`, `classroom.student-submissions.me.readonly`. Opcionais, fora do fluxo padrão: `drive.readonly` (anexos) e `calendar.readonly` (calendário da turma).
 
@@ -180,8 +180,14 @@ Escopos pedidos no login (somente leitura — 9 no total: 3 de identidade + 6 do
 
 - Credenciais Google Cloud + tela de consentimento em modo de teste com o e-mail do aluno cadastrado (ver `COMO_SINCRONIZAR_CLASSROOM.md`).
 - Projeto Supabase criado com o `schema.sql` aplicado (opcional — sem ele a sessão fica no cookie e a sincronização funciona).
-- Testar se a conta da escola bloqueia apps externos.
+- Testar se o acesso for recusado pelo Google (403).
 - Verificação do Google (só se o uso deixar de ser pessoal).
 - **Já implementado (v1.1.0):** login visível com sessão cifrada, persistência do refresh token cifrado (cookie httpOnly + Supabase quando configurado) e `POST /api/sync` real (turmas, atividades, materiais e avisos, com fusão no app). Falta apenas o polling automático de 15 min em segundo plano e a gravação das turmas importadas nas tabelas do Supabase (hoje a fusão é no aparelho do aluno).
-- **Remoção dos exemplos (v1.2.0):** após uma sincronização com pelo menos 1 turma real, os dados de demonstração (Biologia, Matemática, Português e História de exemplo e seus itens) são removidos automaticamente — com 0 turmas, os exemplos ficam para o app não ficar vazio. Quem sincronizou antes da v1.2.0 tem os itens sincronizados migrados das matérias de exemplo para as matérias `cls-` na próxima sincronização, e pode remover os exemplos manualmente em Perfil → Seus dados → "Remover dados de exemplo". "Apagar tudo" continua sendo o reset que recarrega a demonstração.
+- **Remoção dos exemplos (v1.2.0): após uma sincronização com pelo menos 1 turma real, os dados de demonstração (Biologia, Matemática, Português e História de exemplo e seus itens) são removidos automaticamente — com 0 turmas, os exemplos ficam para o app não ficar vazio. Quem sincronizou antes da v1.2.0 tem os itens sincronizados migrados das matérias de exemplo para as matérias `cls-` na próxima sincronização, e pode remover os exemplos manualmente em Perfil → Seus dados → "Remover dados de exemplo". "Apagar tudo" continua sendo o reset que recarrega a demonstração.
+- **Auditoria v1.3.0 (2026-12-05):** quiz sem dupla soma de acertos; materiais e avisos reais do Classroom importados de verdade (inbox + Matérias, com link, dedup por id); paginação com `nextPageToken` em turmas, atividades, materiais e avisos; atividade sem prazo fica "sem prazo definido" (sem prazo inventado); dedup por (turma + id); logout e "Apagar tudo" limpam os dados reais e encerram a sessão; arquivos enviados nunca são apagados na remoção dos exemplos (passam para a primeira turma real); lembretes/resumo/sequência honestos (sem notificação inventada; sequência = dias reais de uso); botão "Entrar" desabilitado enquanto o status carrega; PWA com ícones PNG 192/512 e `/api/*` fora do cache do service worker; fonte Nunito aplicada; textos "conta da escola" trocados por "conta Google"/"conta do Classroom"; versões alinhadas em 1.3.0.
+
+## 15. Pendente de propósito (não é bug)
+- **Supabase como persistência:** não configurado de propósito. A sessão vive no cookie httpOnly e os dados no aparelho (localStorage). O `supabase/schema.sql` e o `saveRefreshTokenToSupabase` continuam no código para uso futuro, mas nada depende deles hoje.
+- **Polling automático de 15 min:** não existe de propósito — a sincronização é manual ("Sincronizar agora") e precisa da sessão/cookie do navegador. Não há cron nem job em segundo plano.
+
 - Nada disso bloqueia o uso imediato em modo demonstração/manual.

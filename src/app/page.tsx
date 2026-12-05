@@ -51,6 +51,15 @@ interface SyncActivity {
   dueDate: { year: number; month: number; day: number } | null;
   maxPoints: number | null;
 }
+interface SyncItem {
+  id: string;
+  courseId: string;
+  courseName: string;
+  title: string;
+  text: string;
+  updateTime: string | null;
+  alternateLink: string | null;
+}
 interface SyncResult {
   ok: boolean;
   courses: { id: string; name: string; section?: string }[];
@@ -59,6 +68,10 @@ interface SyncResult {
   totalMaterials: number;
   totalAnnouncements: number;
   activities: SyncActivity[];
+  materials: SyncItem[];
+  announcements: SyncItem[];
+  truncated?: boolean;
+  failedCourses?: string[];
   lastSync: string;
 }
 const SYNC_KEY = "estuda-sync-v1";
@@ -84,33 +97,92 @@ const DEMO_INBOX_IDS = ["i1", "i2"];
 const DEMO_PLAN_IDS = ["p1", "p2", "p3", "p4", "p5", "p6"];
 const hasDemoData = (s: AppState) => s.subjects.some((x) => DEMO_SUBJECT_IDS.includes(x.id));
 
-/** Remove as 4 matérias de exemplo e TODOS os itens de exemplo ligados a
- * elas (assuntos, atividades, eventos, avisos, arquivos e plano semanal).
- * Preserva tudo o que for real (cls-/sync-/ev-sync-/i-sync-) e qualquer
- * matéria/atividade criada manualmente pelo usuário. Itens sincronizados
- * que porventura ainda apontem para uma matéria de exemplo (caso de quem
- * sincronizou antes desta correção e renomeou a matéria) são transferidos
- * para a primeira matéria restante, para não ficarem órfãos. */
+/** Remove as 4 matérias de exemplo e os itens de exemplo ligados a elas
+ * (assuntos, atividades, eventos, avisos e plano semanal). Preserva tudo o
+ * que for real (cls-/sync-/ev-sync-/i-sync-) e qualquer matéria/atividade
+ * criada manualmente pelo usuário. ARQUIVOS DO USUÁRIO NUNCA SÃO APAGADOS:
+ * os que estavam em matérias de exemplo passam para a primeira matéria
+ * restante (ou para uma matéria "Meus arquivos", se não houver nenhuma).
+ * O evento da sugestão de História (e-hist) sai junto e o status da
+ * sugestão volta para "pending", para não ficar "confirmada" órfã. */
 function removeDemoData(s: AppState): AppState {
   const demo = new Set(DEMO_SUBJECT_IDS);
   const remaining = s.subjects.filter((x) => !demo.has(x.id));
-  const fallbackSubject = remaining[0]?.id;
+  const demoFiles = s.files.filter((f) => demo.has(f.subjectId));
+  let subjects = remaining;
+  let fallbackSubject = remaining[0]?.id;
+  if (demoFiles.length > 0 && !fallbackSubject) {
+    subjects = [
+      ...remaining,
+      { id: "meus-arquivos", name: "Meus arquivos", color: "#1D6FF2", grade: null, turma: "Arquivos enviados por você", aulas: "—" },
+    ];
+    fallbackSubject = "meus-arquivos";
+  }
   const reassign = (subjectId: string) =>
     demo.has(subjectId) && fallbackSubject ? fallbackSubject : subjectId;
   return {
     ...s,
-    subjects: remaining,
+    subjects,
+    suggestionStatus: "pending",
     topics: s.topics.filter((t) => !DEMO_TOPIC_IDS.includes(t.id) && !demo.has(t.subjectId)),
     assignments: s.assignments
       .filter((a) => !DEMO_ASSIGNMENT_IDS.includes(a.id) && !(demo.has(a.subjectId) && !a.id.startsWith("sync-")))
       .map((a) => (demo.has(a.subjectId) ? { ...a, subjectId: reassign(a.subjectId) } : a)),
-    events: s.events.filter((e) => !DEMO_EVENT_IDS.includes(e.id)),
+    events: s.events.filter((e) => !DEMO_EVENT_IDS.includes(e.id) && e.id !== "e-hist"),
     inbox: s.inbox
       .filter((i) => !DEMO_INBOX_IDS.includes(i.id) && !(demo.has(i.subjectId) && !i.id.startsWith("i-sync-")))
       .map((i) => (demo.has(i.subjectId) ? { ...i, subjectId: reassign(i.subjectId) } : i)),
-    files: s.files.filter((f) => !demo.has(f.subjectId)),
+    files: s.files.map((f) => (demo.has(f.subjectId) ? { ...f, subjectId: reassign(f.subjectId) } : f)),
     plan: s.plan.filter((p) => !DEMO_PLAN_IDS.includes(p.id)),
   };
+}
+
+/** Sequência real de uso: dias consecutivos até hoje em que houve atividade
+ * registrada (plano concluído ou quiz finalizado). Nada de contador fixo. */
+function computeStreak(s: AppState): number {
+  const active = new Set<string>([...(s.activityDays || [])]);
+  s.plan.forEach((p) => { if (p.done) active.add(p.dateISO); });
+  let n = 0;
+  const d = new Date();
+  // Se hoje ainda não tem atividade, a sequência conta até ontem.
+  if (!active.has(dayISO(d))) d.setDate(d.getDate() - 1);
+  while (active.has(dayISO(d))) { n++; d.setDate(d.getDate() - 1); }
+  return n;
+}
+
+/** Remove do estado tudo que veio do Classroom (turmas cls-, atividades
+ * sync-, eventos ev-sync-, avisos i-sync-). Usado no logout, para o app
+ * não continuar exibindo turmas reais após sair nem fundi-las com a
+ * próxima conta. */
+function stripRealData(s: AppState): AppState {
+  return {
+    ...s,
+    subjects: s.subjects.filter((x) => !x.id.startsWith("cls-")),
+    assignments: s.assignments.filter((a) => !a.id.startsWith("sync-")),
+    events: s.events.filter((e) => !e.id.startsWith("ev-sync-")),
+    inbox: s.inbox.filter((i) => !i.id.startsWith("i-sync-")),
+  };
+}
+const hasRealSubjects = (s: AppState) => s.subjects.some((x) => x.id.startsWith("cls-"));
+
+/** Validação defensiva do estado carregado do localStorage: se qualquer
+ * coleção não for um array (dado corrompido ou de formato antigo), volta
+ * ao seed de demonstração em vez de tela branca. */
+function isValidState(x: unknown): x is AppState {
+  if (!x || typeof x !== "object") return false;
+  const o = x as Record<string, unknown>;
+  return ["subjects", "topics", "assignments", "events", "inbox", "files", "plan"].every((k) => Array.isArray(o[k]))
+    && Array.isArray(o.streak)
+    && (!o.activityDays || Array.isArray(o.activityDays))
+    && typeof o.reminders === "object" && o.reminders !== null
+    && typeof o.quizBest === "object" && o.quizBest !== null
+    && ["pending", "confirmed", "ignored"].includes(String(o.suggestionStatus));
+}
+function isValidSync(x: unknown): x is SyncResult {
+  if (!x || typeof x !== "object") return false;
+  const o = x as Record<string, unknown>;
+  return Array.isArray(o.courses) && Array.isArray(o.activities)
+    && typeof o.totalCourses === "number" && typeof o.lastSync === "string";
 }
 
 /** Funde as turmas/atividades reais do Classroom no estado local. Turmas
@@ -147,25 +219,47 @@ function mergeSync(s: AppState, r: SyncResult): AppState {
     i.id.startsWith("i-sync-") && migratedFrom.has(i.subjectId) ? { ...i, subjectId: migratedFrom.get(i.subjectId)! } : i
   );
   r.activities.forEach((a) => {
-    // Deduplica só contra outras atividades sincronizadas (nunca contra os
-    // exemplos: uma atividade real pode ter o mesmo título de uma de exemplo).
-    if (assignments.some((x) => x.id === `sync-${a.id}`)) return;
-    if (assignments.some((x) => x.id.startsWith("sync-") && x.title === a.title)) return;
+    // Dedup por (courseId + id da atividade) — duas turmas podem ter o
+    // mesmo título. O id legado `sync-<id>` também conta, para não duplicar
+    // o que já foi sincronizado antes desta correção.
+    const newId = `sync-${a.courseId}-${a.id}`;
+    if (assignments.some((x) => x.id === newId || x.id === `sync-${a.id}`)) return;
     const subjectId = courseToSubject.get(a.courseId) || subjects[0]?.id || "bio";
+    // Sem prazo no Classroom = sem prazo no app (nunca inventar +7 dias).
     const dueISO = a.dueDate
       ? `${a.dueDate.year}-${String(a.dueDate.month).padStart(2, "0")}-${String(a.dueDate.day).padStart(2, "0")}`
-      : dayISO(addDays(new Date(), 7));
-    const dueLabel = dueISO === dayISO(new Date()) ? "hoje, 23:59" : `até ${fmtDateBR(dueISO)}`;
-    assignments.push({ id: `sync-${a.id}`, subjectId, title: a.title, dueISO: `${dueISO}T23:59`, dueLabel });
-    if (!events.some((e) => e.id === `ev-sync-${a.id}` || (e.id.startsWith("ev-sync-") && e.title === a.title))) {
-      events.push({ id: `ev-sync-${a.id}`, title: a.title, dateISO: dueISO, time: "23:59", type: "entrega", origin: "classroom" });
+      : null;
+    const dueLabel = !dueISO
+      ? "sem prazo definido"
+      : dueISO === dayISO(new Date()) ? "hoje, 23:59" : `até ${fmtDateBR(dueISO)}`;
+    assignments.push({ id: newId, subjectId, title: a.title, dueISO: dueISO ? `${dueISO}T23:59` : null, dueLabel });
+    // Evento na agenda só quando há prazo real.
+    if (dueISO && !events.some((e) => e.id === `ev-sync-${a.courseId}-${a.id}` || e.id === `ev-sync-${a.id}`)) {
+      events.push({ id: `ev-sync-${a.courseId}-${a.id}`, title: a.title, dateISO: dueISO, time: "23:59", type: "entrega", origin: "classroom" });
     }
   });
+  // Materiais e avisos reais entram como itens de inbox da turma
+  // (com título, turma e link quando houver), com dedup por id.
+  const inbox = [...inboxBase];
+  const pushInbox = (id: string, subjectId: string, kind: "material" | "aviso", title: string, text: string, timeISO: string, link?: string | null) => {
+    if (inbox.some((i) => i.id === id)) return;
+    inbox.push({ id, subjectId, kind, title, text: text || title, timeISO, read: false, ...(link ? { link } : {}) });
+  };
+  (r.materials || []).forEach((m) => {
+    const subjectId = courseToSubject.get(m.courseId) || subjects[0]?.id || "bio";
+    pushInbox(`i-sync-mat-${m.courseId}-${m.id}`, subjectId, "material", m.title, m.text || `Material de ${m.courseName}.`, m.updateTime || new Date().toISOString(), m.alternateLink);
+  });
+  (r.announcements || []).forEach((a) => {
+    const subjectId = courseToSubject.get(a.courseId) || subjects[0]?.id || "bio";
+    pushInbox(`i-sync-ann-${a.courseId}-${a.id}`, subjectId, "aviso", a.title, a.text || `Aviso de ${a.courseName}.`, a.updateTime || new Date().toISOString(), a.alternateLink);
+  });
+  // UM único item de status de sync, atualizado a cada sincronização
+  // (antes cada sync empilhava um item novo sem limite).
   const firstSubject = courseToSubject.values().next().value || subjects[0]?.id || "bio";
-  const inbox = [
-    { id: `i-sync-${r.lastSync}`, subjectId: firstSubject, kind: "aviso" as const, title: "Classroom sincronizado", text: `${r.totalCourses} turma(s), ${r.totalActivities} atividade(s), ${r.totalMaterials} material(is) e ${r.totalAnnouncements} aviso(s) importados do Google Classroom.`, timeISO: new Date().toISOString(), read: false },
-    ...inboxBase,
-  ];
+  const statusText = `${r.totalCourses} turma(s), ${r.totalActivities} atividade(s), ${(r.materials || []).length} material(is) e ${(r.announcements || []).length} aviso(s) importados do Google Classroom.${r.truncated ? " Atenção: o limite de páginas foi atingido — pode haver mais itens no Classroom." : ""}${(r.failedCourses || []).length > 0 ? ` Não foi possível ler: ${(r.failedCourses || []).join(", ")}.` : ""}`;
+  const statusIdx = inbox.findIndex((i) => i.id === "i-sync-status");
+  const statusItem = { id: "i-sync-status", subjectId: firstSubject, kind: "aviso" as const, title: "Classroom sincronizado", text: statusText, timeISO: new Date().toISOString(), read: false };
+  if (statusIdx >= 0) inbox[statusIdx] = statusItem; else inbox.unshift(statusItem);
   const merged: AppState = { ...s, subjects, assignments, events, inbox };
   // Só remove os exemplos quando há turmas reais — com 0 turmas o app
   // ficaria vazio e a demonstração continua sendo útil.
@@ -191,8 +285,20 @@ export default function Home() {
   const [syncing, setSyncing] = useState(false);
   const [syncInfo, setSyncInfo] = useState<SyncResult | null>(null);
 
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const update = (fn: (s: AppState) => AppState) => setState((prev) => fn(prev));
-  const say = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 3000); };
+  // Toast novo não pode ser apagado pelo timer do anterior.
+  const say = (msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 4000);
+  };
+  useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current); }, []);
+  // Registra hoje como dia de uso real (alimenta a sequência).
+  const recordActivity = () => {
+    const today = dayISO(new Date());
+    update((st) => (st.activityDays || []).includes(today) ? st : { ...st, activityDays: [...(st.activityDays || []), today] });
+  };
   const refreshAuth = async () => {
     try {
       const r = await fetch("/api/auth/status");
@@ -236,12 +342,29 @@ export default function Home() {
   };
 
   useEffect(() => {
+    let restored = false;
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) setState(JSON.parse(raw) as AppState);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (isValidState(parsed)) {
+          // Plano semanal vencido (todas as datas no passado) é regenerado
+          // a partir de hoje, em vez de apodrecer para sempre.
+          const today = dayISO(new Date());
+          const plan = parsed.plan.length > 0 && parsed.plan.every((x) => x.dateISO < today)
+            ? buildSeed(new Date()).plan
+            : parsed.plan;
+          setState({ ...parsed, plan, activityDays: parsed.activityDays || [] });
+        } else { restored = true; }
+      }
       const syncRaw = localStorage.getItem(SYNC_KEY);
-      if (syncRaw) setSyncInfo(JSON.parse(syncRaw) as SyncResult);
-    } catch { /* seed de demonstração permanece */ }
+      if (syncRaw) {
+        const parsedSync: unknown = JSON.parse(syncRaw);
+        if (isValidSync(parsedSync)) setSyncInfo(parsedSync);
+        else localStorage.removeItem(SYNC_KEY);
+      }
+    } catch { restored = true; /* seed de demonstração permanece */ }
+    if (restored) setToast("Os dados salvos estavam corrompidos e foram restaurados para a demonstração.");
     setLoaded(true);
     if (process.env.NODE_ENV === "production" && "serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
@@ -262,14 +385,26 @@ export default function Home() {
       setAuth((a) => (a ? { ...a, connected: false, email: null, lastSync: null, syncSummary: null } : a));
       setSyncInfo(null);
       try { localStorage.removeItem(SYNC_KEY); } catch { /* sem armazenamento */ }
+      // Sair também tira as turmas reais da tela (e não as funde com a próxima conta).
+      setState((prev) => {
+        const stripped = stripRealData(prev);
+        return stripped.subjects.length === 0 ? buildSeed(new Date()) : stripped;
+      });
       say("Você saiu da conta Google.");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const quotaWarned = useRef(false);
   useEffect(() => {
     if (!loaded) return;
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch { /* armazenamento cheio */ }
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {
+      // Quota estourada: avisar em vez de falhar em silêncio.
+      if (!quotaWarned.current) {
+        quotaWarned.current = true;
+        say("Armazenamento local cheio — apague arquivos enviados ou dados antigos para continuar salvando.");
+      }
+    }
     document.documentElement.classList.toggle("dark", state.dark);
   }, [state, loaded]);
 
@@ -283,6 +418,8 @@ export default function Home() {
   const confirmSuggestion = () => {
     if (!suggestion?.suggestion) return;
     const sug = suggestion.suggestion;
+    // Duplo clique não duplica o evento: verificar antes de criar.
+    if (state.events.some((e) => e.id === "e-hist")) { say("A prova de História já está na agenda."); return; }
     update((s) => ({
       ...s,
       suggestionStatus: "confirmed",
@@ -292,7 +429,12 @@ export default function Home() {
     say("Prova de História adicionada à agenda.");
   };
   const ignoreSuggestion = () => {
-    update((s) => ({ ...s, suggestionStatus: "ignored" }));
+    if (!suggestion) return;
+    update((s) => ({
+      ...s,
+      suggestionStatus: "ignored",
+      inbox: s.inbox.map((i) => (i.id === suggestion.id ? { ...i, read: true } : i)),
+    }));
     say("Sugestão ignorada.");
   };
 
@@ -301,25 +443,45 @@ export default function Home() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url; a.download = "estuda-plus-dados.json"; a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     say("Dados exportados em JSON.");
   };
-  const wipeAll = () => {
-    if (!window.confirm("Apagar TODOS os dados do Estuda+ neste aparelho? Isso não pode ser desfeito.")) return;
-    localStorage.removeItem(STORAGE_KEY);
+  const wipeAll = async () => {
+    if (!window.confirm("Apagar TODOS os dados do Estuda+ neste aparelho, incluindo turmas sincronizadas e arquivos enviados? Isso encerra a sessão do Google e não pode ser desfeito.")) return;
+    try { await fetch("/api/auth/logout", { method: "POST" }); } catch { /* sessão local já vai embora */ }
+    try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(SYNC_KEY); } catch { /* sem armazenamento */ }
+    setSyncInfo(null);
+    setAuth(null);
     setState(buildSeed(new Date()));
     setTab("inicio");
-    say("Tudo apagado. Dados de demonstração recarregados.");
+    say("Tudo apagado e sessão encerrada. Dados de demonstração recarregados.");
+  };
+  // Sair: encerra a sessão no servidor e tira os dados reais da tela.
+  const doLogout = async () => {
+    try { await fetch("/api/auth/logout", { method: "POST" }); } catch { /* segue limpando local */ }
+    try { localStorage.removeItem(SYNC_KEY); } catch { /* sem armazenamento */ }
+    setSyncInfo(null);
+    setAuth(null);
+    setState((prev) => {
+      const stripped = stripRealData(prev);
+      return stripped.subjects.length === 0 ? buildSeed(new Date()) : stripped;
+    });
+    setTab("inicio");
+    say("Você saiu da conta Google.");
   };
   // Remoção manual dos exemplos (para quem sincronizou antes da v1.2.0).
   // NÃO é o "Apagar tudo": não toca nas turmas reais nem nos dados do usuário.
   const removeDemo = () => {
     if (!hasDemoData(state)) { say("Não há dados de exemplo para remover."); return; }
-    if (!window.confirm("Remover os dados de exemplo (Biologia, Matemática, Português e História de demonstração, com suas atividades e avisos de exemplo)? Suas turmas reais do Classroom e seus dados não são afetados.")) return;
+    if (!window.confirm("Remover os dados de exemplo (Biologia, Matemática, Português e História de demonstração, com suas atividades e avisos de exemplo)? Seus arquivos enviados NÃO são apagados: eles passam para a primeira turma real. Suas turmas reais do Classroom não são afetadas.")) return;
     update((s) => removeDemoData(s));
     say("Dados de exemplo removidos — agora só as suas turmas reais do Classroom.");
   };
 
+  const deleteFile = (fileId: string) => {
+    update((s) => ({ ...s, files: s.files.filter((f) => f.id !== fileId) }));
+    say("Arquivo excluído.");
+  };
   const onUpload = (subjectId: string, file: File | undefined) => {
     if (!file) return;
     if (file.size > MAX_UPLOAD_BYTES) { say("Arquivo muito grande — limite de ~1,5 MB."); return; }
@@ -353,9 +515,20 @@ export default function Home() {
   };
 
   const summaryText = useMemo(() => {
-    const bioExam = state.events.find((e) => e.type === "prova" && e.title.includes("Biologia"));
-    return `${state.assignments.length} entregas até amanhã e prova de Biologia ${bioExam ? fmtDateBR(bioExam.dateISO) : "em breve"}. Sugestão: 25 min de flashcards de divisão celular hoje.`;
-  }, [state.assignments, state.events]);
+    const today = dayISO(new Date());
+    const tomorrow = dayISO(addDays(new Date(), 1));
+    const dueSoon = state.assignments.filter((a) => a.dueISO && (a.dueISO.slice(0, 10) === today || a.dueISO.slice(0, 10) === tomorrow));
+    const nextExam = [...state.events].filter((e) => e.type === "prova" && e.dateISO >= today).sort((a, b) => a.dateISO.localeCompare(b.dateISO))[0];
+    const firstTopic = state.topics[0];
+    const firstAssignment = [...state.assignments].filter((a) => a.dueISO).sort((a, b) => (a.dueISO || "").localeCompare(b.dueISO || ""))[0];
+    const suggestionPart = firstTopic
+      ? `Sugestão: revise ${firstTopic.name} hoje.`
+      : firstAssignment
+        ? `Sugestão: comece por “${firstAssignment.title}”.`
+        : "Sem assuntos mapeados ainda — sincronize o Classroom ou explore as matérias.";
+    if (dueSoon.length === 0 && !nextExam) return `Nenhuma entrega para hoje ou amanhã. ${suggestionPart}`;
+    return `${dueSoon.length} entrega(s) para hoje ou amanhã${nextExam ? ` e prova ${fmtDateBR(nextExam.dateISO)}` : ""}. ${suggestionPart}`;
+  }, [state.assignments, state.events, state.topics]);
 
   return (
     <div className="mx-auto min-h-screen w-full max-w-[480px] px-3 pb-28 pt-4" style={{ background: "var(--bg)" }}>
@@ -365,7 +538,7 @@ export default function Home() {
           <h1 className="text-2xl font-black leading-tight">Estuda<span style={{ color: "#1D6FF2" }}>+</span></h1>
         </div>
         <div className="flex items-center gap-2">
-          <span className="rounded-full px-2.5 py-1 text-[11px] font-bold" style={{ background: "#FFF3D6", color: "#8A5A00" }}>🔥 {state.streak.length} dias seguidos</span>
+          <span className="rounded-full px-2.5 py-1 text-[11px] font-bold" style={{ background: "#FFF3D6", color: "#8A5A00" }}>🔥 {computeStreak(state)} dia(s) seguidos</span>
           <button onClick={() => update((s) => ({ ...s, dark: !s.dark }))} className="card px-3 py-2 text-sm font-bold" aria-label="Alternar modo escuro">{state.dark ? "☀️" : "🌙"}</button>
         </div>
       </header>
@@ -373,11 +546,11 @@ export default function Home() {
       {tab === "inicio" && (
         <HomeTab state={state} summaryText={summaryText} unread={unread} markRead={markRead} markAllRead={markAllRead}
           goAgenda={() => setTab("agenda")} goStudy={() => { setTab("estudar"); }}
-          auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={doLogin} onSync={() => runSync(false)} />
+          auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={doLogin} onSync={() => runSync(false)} onLogout={doLogout} />
       )}
       {tab === "materias" && (
         <SubjectsTab state={state} selected={selectedSubject} setSelected={setSelectedSubject} subTab={subTab} setSubTab={setSubTab}
-          onUpload={onUpload} renameId={renameId} setRenameId={setRenameId} renameVal={renameVal} setRenameVal={setRenameVal}
+          onUpload={onUpload} onDeleteFile={deleteFile} renameId={renameId} setRenameId={setRenameId} renameVal={renameVal} setRenameVal={setRenameVal}
           doRename={doRename} mergeFrom={mergeFrom} setMergeFrom={setMergeFrom} mergeTo={mergeTo} setMergeTo={setMergeTo} doMerge={doMerge}
           update={update} say={say} />
       )}
@@ -386,15 +559,15 @@ export default function Home() {
           ignoreSuggestion={ignoreSuggestion} calMonth={calMonth} setCalMonth={setCalMonth} say={say} />
       )}
       {tab === "estudar" && (
-        <StudyTab state={state} update={update} topic={studyTopic} setTopic={setStudyTopic} mode={studyMode} setMode={setStudyMode} say={say} />
+        <StudyTab state={state} update={update} topic={studyTopic} setTopic={setStudyTopic} mode={studyMode} setMode={setStudyMode} say={say} onActivity={recordActivity} />
       )}
       {tab === "perfil" && (
         <ProfileTab state={state} update={update} exportData={exportData} wipeAll={wipeAll} removeDemo={removeDemo} showConnect={showConnect} setShowConnect={setShowConnect}
-          auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={doLogin} onSync={() => runSync(false)} />
+          auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={doLogin} onSync={() => runSync(false)} onLogout={doLogout} />
       )}
 
       {toast && (
-        <div className="fixed bottom-24 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-full bg-black px-4 py-2 text-sm font-bold text-white shadow-lg">{toast}</div>
+        <div className="fixed bottom-24 left-1/2 z-50 w-[calc(100vw-2rem)] max-w-[440px] -translate-x-1/2 break-words rounded-2xl bg-black px-4 py-2.5 text-center text-sm font-bold text-white shadow-lg">{toast}</div>
       )}
 
       <nav className="fixed bottom-0 left-1/2 z-40 w-full max-w-[480px] -translate-x-1/2 border-t px-2 pb-[env(safe-area-inset-bottom)] pt-2"
@@ -416,9 +589,9 @@ export default function Home() {
 }
 
 /* ---------------- Login ---------------- */
-function LoginBanner({ auth, syncing, syncInfo, onLogin, onSync }: {
+function LoginBanner({ auth, syncing, syncInfo, onLogin, onSync, onLogout }: {
   auth: AuthStatus | null; syncing: boolean; syncInfo: SyncResult | null;
-  onLogin: () => void; onSync: () => void;
+  onLogin: () => void; onSync: () => void; onLogout: () => void;
 }) {
   if (auth?.connected) {
     return (
@@ -429,22 +602,23 @@ function LoginBanner({ auth, syncing, syncInfo, onLogin, onSync }: {
           {syncInfo ? ` · ${syncInfo.totalCourses} turma(s), ${syncInfo.totalActivities} atividade(s)` : ""}
         </p>
         <div className="mt-3 flex gap-2">
-          <button onClick={onSync} disabled={syncing} className="btn-primary flex-1 rounded-full px-4 py-2 text-sm font-black text-white disabled:opacity-50">
+          <button onClick={onSync} disabled={syncing} className="btn-primary min-h-11 flex-1 rounded-full px-4 py-2 text-sm font-black text-white disabled:opacity-50">
             {syncing ? "Sincronizando turmas..." : "🔄 Sincronizar agora"}
           </button>
-          <a href="/api/auth/logout" className="rounded-full border px-4 py-2 text-sm font-bold" style={{ borderColor: "var(--border)" }}>Sair</a>
+          <button onClick={onLogout} className="min-h-11 rounded-full border px-4 py-2 text-sm font-bold" style={{ borderColor: "var(--border)" }}>Sair</button>
         </div>
       </section>
     );
   }
+  const loading = auth === null;
   return (
     <section className="card p-4">
-      <p className="text-sm font-black">🔐 Entrar com a conta Google (escola)</p>
+      <p className="text-sm font-black">🔐 Entrar com a conta Google</p>
       <p className="mt-1 text-sm leading-snug" style={{ color: "var(--muted)" }}>
-        Você está no modo demonstração. Entre com a conta da escola para trazer suas turmas, atividades e avisos reais do Classroom.
+        Você está no modo demonstração. Entre com a conta do Classroom para trazer suas turmas, atividades e avisos reais do Classroom.
       </p>
-      <button onClick={onLogin} className="btn-primary mt-3 w-full rounded-full px-4 py-2.5 text-sm font-black text-white">
-        Entrar com a conta Google (escola)
+      <button onClick={onLogin} disabled={loading} className="btn-primary mt-3 min-h-11 w-full rounded-full px-4 py-2.5 text-sm font-black text-white disabled:opacity-50">
+        {loading ? "Carregando…" : "Entrar com a conta Google"}
       </button>
       <p className="mt-2 text-[11px]" style={{ color: "var(--muted)" }}>
         Somente leitura: o app nunca publica, entrega ou altera nada no Classroom. Sem credenciais configuradas, o botão abre o passo a passo de conexão.
@@ -454,16 +628,24 @@ function LoginBanner({ auth, syncing, syncInfo, onLogin, onSync }: {
 }
 
 /* ---------------- Início ---------------- */
-function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, goStudy, auth, syncing, syncInfo, onLogin, onSync }: {
+function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, goStudy, auth, syncing, syncInfo, onLogin, onSync, onLogout }: {
   state: AppState; summaryText: string; unread: number;
   markRead: (id: string) => void; markAllRead: () => void;
   goAgenda: () => void; goStudy: () => void;
   auth: AuthStatus | null; syncing: boolean; syncInfo: SyncResult | null;
-  onLogin: () => void; onSync: () => void;
+  onLogin: () => void; onSync: () => void; onLogout: () => void;
 }) {
+  const today = dayISO(new Date());
+  const sortedAssignments = [...state.assignments].sort((a, b) => {
+    if (!a.dueISO && !b.dueISO) return a.title.localeCompare(b.title);
+    if (!a.dueISO) return 1;
+    if (!b.dueISO) return -1;
+    return a.dueISO.localeCompare(b.dueISO);
+  });
+  const noDue = sortedAssignments.filter((a) => !a.dueISO);
   return (
     <div className="space-y-3">
-      <LoginBanner auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={onLogin} onSync={onSync} />
+      <LoginBanner auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={onLogin} onSync={onSync} onLogout={onLogout} />
       <h2 className="px-1 text-lg font-black">{todayGreeting()}</h2>
       <section className="btn-primary rounded-[18px] p-4 text-white shadow-md">
         <p className="text-[11px] font-black tracking-widest opacity-80">RESUMO DO DIA</p>
@@ -476,18 +658,32 @@ function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, 
 
       <section>
         <h3 className="mb-2 px-1 text-base font-black">Para entregar</h3>
-        <div className="space-y-2">
-          {state.assignments.map((a) => (
-            <div key={a.id} className="card flex items-center gap-3 p-3">
-              <span className="h-10 w-1.5 shrink-0 rounded-full" style={{ background: subjectColor(state, a.subjectId) }} />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-bold">{a.title}</p>
-                <p className="text-xs" style={{ color: "var(--muted)" }}>{subjectName(state, a.subjectId)} · {a.dueLabel}</p>
-              </div>
-              <span className="shrink-0 rounded-full bg-[#FDECEC] px-2 py-1 text-[11px] font-black text-[#E5484D]">⏰ {a.dueLabel}</span>
-            </div>
-          ))}
-        </div>
+        {sortedAssignments.length === 0 ? (
+          <div className="card p-4 text-center">
+            <p className="text-2xl">📭</p>
+            <p className="mt-1 text-sm font-bold">Nenhuma atividade por aqui</p>
+            <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>{auth?.connected ? "Sincronize de novo para buscar atividades novas do Classroom." : "Entre com a conta do Classroom para trazer suas atividades reais, ou explore os exemplos em Matérias."}</p>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {sortedAssignments.map((a) => {
+              const overdue = !!a.dueISO && a.dueISO.slice(0, 10) < today;
+              return (
+                <div key={a.id} className="card flex items-center gap-3 p-3">
+                  <span className="h-10 w-1.5 shrink-0 rounded-full" style={{ background: subjectColor(state, a.subjectId) }} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-bold">{a.title}</p>
+                    <p className="text-xs" style={{ color: "var(--muted)" }}>{subjectName(state, a.subjectId)} · {a.dueLabel}</p>
+                  </div>
+                  <span className="shrink-0 rounded-full px-2 py-1 text-[11px] font-black" style={overdue ? { background: "#FDECEC", color: "#E5484D" } : a.dueISO ? { background: "#FFF3D6", color: "#8A5A00" } : { background: "#F3F5FA", color: "var(--muted)" }}>{overdue ? "⚠️ atrasada" : `⏰ ${a.dueLabel}`}</span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {noDue.length > 0 && (
+          <p className="mt-2 px-1 text-xs" style={{ color: "var(--muted)" }}>{noDue.length} atividade(s) sem prazo definido — aparecem no fim da lista, sem evento na agenda.</p>
+        )}
       </section>
 
       <section>
@@ -496,50 +692,74 @@ function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, 
           {unread > 0 && <button onClick={markAllRead} className="text-xs font-bold text-[#1D6FF2]">Marcar tudo como lido</button>}
         </div>
         <p className="mb-2 px-1 text-[11px]" style={{ color: "var(--muted)" }}>{auth?.connected ? "Turmas reais importadas do Classroom — após a sincronização, só ficam as suas turmas reais; os exemplos são removidos." : "Dados de demonstração — não são posts reais do Classroom."}</p>
-        <div className="space-y-2">
-          {state.inbox.map((item) => (
-            <article key={item.id} className="card p-3" style={{ opacity: item.read ? 0.65 : 1 }}>
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-sm font-bold">{item.title}</p>
-                  <p className="text-xs" style={{ color: "var(--muted)" }}>{subjectName(state, item.subjectId)} · {relTime(item.timeISO)} · {item.kind}</p>
-                  <p className="mt-1 text-sm leading-snug">{item.text}</p>
-                  {item.suggestion && <p className="mt-1 rounded-lg bg-[#FFF3D6] p-2 text-xs font-semibold text-[#8A5A00]">🤖 Sugestão da IA: {item.suggestion.title} em {fmtDateBR(item.suggestion.dateISO)} — {item.suggestion.detail}</p>}
+        {state.inbox.length === 0 ? (
+          <div className="card p-4 text-center">
+            <p className="text-sm font-bold">Nenhum aviso ainda</p>
+            <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>Os avisos e materiais do Classroom aparecem aqui depois da sincronização.</p>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {state.inbox.map((item) => (
+              <article key={item.id} className="card p-3" style={{ opacity: item.read ? 0.65 : 1 }}>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold">{item.title}</p>
+                    <p className="text-xs" style={{ color: "var(--muted)" }}>{subjectName(state, item.subjectId)} · {relTime(item.timeISO)} · {item.kind}</p>
+                    <p className="mt-1 text-sm leading-snug">{item.text}</p>
+                    {item.link && <a href={item.link} target="_blank" rel="noreferrer" className="mt-1 inline-block text-xs font-bold text-[#1D6FF2]">Abrir no Classroom ↗</a>}
+                    {item.suggestion && <p className="mt-1 rounded-lg bg-[#FFF3D6] p-2 text-xs font-semibold text-[#8A5A00]">🤖 Sugestão da IA: {item.suggestion.title} em {fmtDateBR(item.suggestion.dateISO)} — {item.suggestion.detail}</p>}
+                  </div>
+                  {!item.read && <button onClick={() => markRead(item.id)} className="shrink-0 rounded-full bg-[#1D6FF2] px-3 py-1.5 text-xs font-black text-white">Marcar lido</button>}
                 </div>
-                {!item.read && <button onClick={() => markRead(item.id)} className="shrink-0 rounded-full bg-[#1D6FF2] px-3 py-1.5 text-xs font-black text-white">Marcar lido</button>}
-              </div>
-            </article>
-          ))}
-        </div>
+              </article>
+            ))}
+          </div>
+        )}
       </section>
 
       <section className="card p-4">
         <h3 className="text-base font-black">Seu progresso</h3>
-        <div className="mt-2 space-y-2">
-          {state.topics.map((t) => (
+        {state.topics.length === 0 ? (
+          <p className="mt-2 text-sm" style={{ color: "var(--muted)" }}>Nenhum assunto mapeado ainda. Depois de sincronizar, os assuntos das suas turmas aparecem aqui com o progresso.</p>
+        ) : (
+          <div className="mt-2 space-y-2">
+            {state.topics.map((t) => (
             <div key={t.id}>
               <div className="flex justify-between text-xs font-bold"><span>{t.name}</span><span>{t.mastery === null ? "sem medição" : `${t.mastery}% dominado`}</span></div>
               <div className="mt-1 h-2 overflow-hidden rounded-full bg-[#E4E8F0]"><div className="h-full rounded-full bg-[#1FA36B]" style={{ width: `${t.mastery ?? 0}%` }} /></div>
               <p className="mt-0.5 text-[11px]" style={{ color: "var(--muted)" }}>Fonte: {t.source}</p>
             </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );
 }
 
 /* ---------------- Matérias ---------------- */
-function SubjectsTab({ state, selected, setSelected, subTab, setSubTab, onUpload, renameId, setRenameId, renameVal, setRenameVal, doRename, mergeFrom, setMergeFrom, mergeTo, setMergeTo, doMerge, update, say }: {
+function SubjectsTab({ state, selected, setSelected, subTab, setSubTab, onUpload, onDeleteFile, renameId, setRenameId, renameVal, setRenameVal, doRename, mergeFrom, setMergeFrom, mergeTo, setMergeTo, doMerge, update, say }: {
   state: AppState; selected: string | null; setSelected: (v: string | null) => void;
   subTab: "atividades" | "materiais" | "avisos" | "assuntos"; setSubTab: (v: "atividades" | "materiais" | "avisos" | "assuntos") => void;
-  onUpload: (subjectId: string, f: File | undefined) => void;
+  onUpload: (subjectId: string, f: File | undefined) => void; onDeleteFile: (id: string) => void;
   renameId: string | null; setRenameId: (v: string | null) => void; renameVal: string; setRenameVal: (v: string) => void; doRename: () => void;
   mergeFrom: string | null; setMergeFrom: (v: string | null) => void; mergeTo: string; setMergeTo: (v: string) => void; doMerge: () => void;
   update: (fn: (s: AppState) => AppState) => void; say: (m: string) => void;
 }) {
   const subj = state.subjects.find((s) => s.id === selected);
   if (!subj) {
+    if (state.subjects.length === 0) {
+      return (
+        <div className="space-y-3">
+          <h2 className="px-1 text-lg font-black">Matérias</h2>
+          <div className="card p-4 text-center">
+            <p className="text-2xl">📚</p>
+            <p className="mt-1 text-sm font-bold">Nenhuma matéria ainda</p>
+            <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>Entre com a conta do Classroom na aba Início e toque em “Sincronizar agora” — suas turmas reais aparecem aqui como matérias.</p>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="space-y-2">
         <h2 className="px-1 text-lg font-black">Matérias</h2>
@@ -576,7 +796,8 @@ function SubjectsTab({ state, selected, setSelected, subTab, setSubTab, onUpload
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
           <button onClick={() => { setRenameId(subj.id); setRenameVal(subj.name); }} className="rounded-full border px-3 py-1.5 text-xs font-bold" style={{ borderColor: "var(--border)" }}>✏️ Renomear</button>
-          <button onClick={() => { setMergeFrom(subj.id); setMergeTo(state.subjects.find((x) => x.id !== subj.id)?.id || ""); }} className="rounded-full border px-3 py-1.5 text-xs font-bold" style={{ borderColor: "var(--border)" }}>🔀 Unificar com outra</button>
+          <button disabled={state.subjects.length < 2} title={state.subjects.length < 2 ? "É preciso ter pelo menos 2 matérias para unificar" : undefined} onClick={() => { setMergeFrom(subj.id); setMergeTo(state.subjects.find((x) => x.id !== subj.id)?.id || ""); }} className="rounded-full border px-3 py-1.5 text-xs font-bold disabled:opacity-50" style={{ borderColor: "var(--border)" }}>🔀 Unificar com outra</button>
+          {state.subjects.length < 2 && <p className="mt-1 text-[11px]" style={{ color: "var(--muted)" }}>Para unificar é preciso ter pelo menos 2 matérias.</p>}
         </div>
         {renameId === subj.id && (
           <div className="mt-3 flex gap-2">
@@ -624,19 +845,27 @@ function SubjectsTab({ state, selected, setSelected, subTab, setSubTab, onUpload
       )}
       {subTab === "materiais" && (
         <div className="space-y-2">
-          <label className="card flex cursor-pointer items-center justify-center gap-2 p-4 text-sm font-bold text-[#1D6FF2]">
+          <label className="card flex min-h-12 cursor-pointer items-center justify-center gap-2 p-4 text-sm font-bold text-[#1D6FF2]">
             📎 Enviar PDF ou foto (máx. ~1,5 MB)
-            <input type="file" accept="application/pdf,image/*" className="hidden" onChange={(e) => onUpload(subj.id, e.target.files?.[0])} />
+            <input type="file" accept="application/pdf,image/*" className="hidden" onChange={(e) => { onUpload(subj.id, e.target.files?.[0]); e.target.value = ""; }} />
           </label>
-          {subj.id === "bio" && <div className="card p-3"><p className="text-sm font-bold">Slides da aula 12: Divisão celular (PDF)</p><p className="text-xs" style={{ color: "var(--muted)" }}>18 páginas · material do professor</p></div>}
+          {state.inbox.filter((i) => i.subjectId === subj.id && i.kind === "material").map((i) => (
+            <div key={i.id} className="card p-3">
+              <p className="text-sm font-bold">{i.title}</p>
+              <p className="text-sm">{i.text}</p>
+              <p className="text-xs" style={{ color: "var(--muted)" }}>Material do Classroom · {relTime(i.timeISO)}</p>
+              {i.link && <a href={i.link} target="_blank" rel="noreferrer" className="mt-1 inline-block text-xs font-bold text-[#1D6FF2]">Abrir no Classroom ↗</a>}
+            </div>
+          ))}
           {files.map((f) => (
             <div key={f.id} className="card flex items-center gap-3 p-3">
               <span className="text-xl">📄</span>
               <div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{f.name}</p><p className="text-xs" style={{ color: "var(--muted)" }}>{(f.size / 1024).toFixed(0)} KB · salvo localmente</p></div>
               <a href={f.dataUrl} download={f.name} className="shrink-0 text-xs font-bold text-[#1D6FF2]">Abrir</a>
+              <button onClick={() => onDeleteFile(f.id)} aria-label={`Excluir ${f.name}`} className="shrink-0 rounded-full bg-[#FDECEC] px-2.5 py-1.5 text-xs font-black text-[#E5484D]">Excluir</button>
             </div>
           ))}
-          {files.length === 0 && subj.id !== "bio" && <p className="text-sm" style={{ color: "var(--muted)" }}>Nenhum arquivo seu nesta matéria ainda.</p>}
+          {files.length === 0 && state.inbox.filter((i) => i.subjectId === subj.id && i.kind === "material").length === 0 && <p className="text-sm" style={{ color: "var(--muted)" }}>Nenhum material nesta matéria ainda. Envie um PDF ou foto acima, ou sincronize o Classroom.</p>}
         </div>
       )}
       {subTab === "avisos" && (
@@ -677,10 +906,16 @@ function AgendaTab({ state, update, suggestion, confirmSuggestion, ignoreSuggest
   const cells: (number | null)[] = [...Array(startDow).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
   const monthName = first.toLocaleDateString("pt-BR", { month: "long", year: "numeric" });
   const eventsFor = (day: number) => state.events.filter((e) => e.dateISO === dayISO(new Date(calMonth.y, calMonth.m, day)));
-  const upcoming = [...state.events].sort((a, b) => a.dateISO.localeCompare(b.dateISO));
+  const todayISO = dayISO(new Date());
+  const upcoming = [...state.events].filter((e) => e.dateISO >= todayISO).sort((a, b) => a.dateISO.localeCompare(b.dateISO));
+  const past = [...state.events].filter((e) => e.dateISO < todayISO).sort((a, b) => b.dateISO.localeCompare(a.dateISO));
+  const [showPast, setShowPast] = useState(false);
+  const deleteEvent = (id: string) => {
+    update((st) => ({ ...st, events: st.events.filter((e) => e.id !== id) }));
+    say("Evento excluído da agenda.");
+  };
   const prevMonth = () => setCalMonth(calMonth.m === 0 ? { y: calMonth.y - 1, m: 11 } : { y: calMonth.y, m: calMonth.m - 1 });
   const nextMonth = () => setCalMonth(calMonth.m === 11 ? { y: calMonth.y + 1, m: 0 } : { y: calMonth.y, m: calMonth.m + 1 });
-  const todayISO = dayISO(new Date());
   return (
     <div className="space-y-3">
       <h2 className="px-1 text-lg font-black">Agenda</h2>
@@ -728,19 +963,40 @@ function AgendaTab({ state, update, suggestion, confirmSuggestion, ignoreSuggest
 
       <section>
         <h3 className="mb-2 px-1 text-base font-black">Próximos dias</h3>
-        <div className="space-y-2">
-          {upcoming.map((e) => (
-            <div key={e.id} className="card flex items-center gap-3 p-3">
-              <span className="h-10 w-1.5 shrink-0 rounded-full" style={{ background: e.type === "prova" ? "#E5484D" : "#1D6FF2" }} />
-              <div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{e.title}</p><p className="text-xs" style={{ color: "var(--muted)" }}>{fmtDateBR(e.dateISO)}{e.time ? ` · ${e.time}` : ""} · {e.type}{e.origin === "sugestao_ia" ? " · sugestão da IA" : ""}</p></div>
-            </div>
-          ))}
-        </div>
+        {upcoming.length === 0 ? (
+          <p className="card p-4 text-sm" style={{ color: "var(--muted)" }}>Nada agendado a partir de hoje. Atividades com prazo do Classroom aparecem aqui após a sincronização.</p>
+        ) : (
+          <div className="space-y-2">
+            {upcoming.map((e) => (
+              <div key={e.id} className="card flex items-center gap-3 p-3">
+                <span className="h-10 w-1.5 shrink-0 rounded-full" style={{ background: e.type === "prova" ? "#E5484D" : "#1D6FF2" }} />
+                <div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{e.title}</p><p className="text-xs" style={{ color: "var(--muted)" }}>{fmtDateBR(e.dateISO)}{e.time ? ` · ${e.time}` : ""} · {e.type}{e.origin === "sugestao_ia" ? " · sugestão da IA" : ""}</p></div>
+                <button onClick={() => deleteEvent(e.id)} aria-label={`Excluir ${e.title}`} className="shrink-0 rounded-full bg-[#FDECEC] px-2.5 py-1.5 text-xs font-black text-[#E5484D]">Excluir</button>
+              </div>
+            ))}
+          </div>
+        )}
+        {past.length > 0 && (
+          <div className="mt-2">
+            <button onClick={() => setShowPast(!showPast)} className="text-xs font-bold text-[#1D6FF2]">{showPast ? "Esconder eventos passados" : `Ver eventos passados (${past.length})`}</button>
+            {showPast && (
+              <div className="mt-2 space-y-2" style={{ opacity: 0.65 }}>
+                {past.map((e) => (
+                  <div key={e.id} className="card flex items-center gap-3 p-3">
+                    <span className="h-10 w-1.5 shrink-0 rounded-full" style={{ background: "#9AA7BD" }} />
+                    <div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{e.title}</p><p className="text-xs" style={{ color: "var(--muted)" }}>{fmtDateBR(e.dateISO)} · {e.type}</p></div>
+                    <button onClick={() => deleteEvent(e.id)} aria-label={`Excluir ${e.title}`} className="shrink-0 rounded-full bg-[#FDECEC] px-2.5 py-1.5 text-xs font-black text-[#E5484D]">Excluir</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       <section className="card p-4">
         <h3 className="text-base font-black">Lembretes</h3>
-        <p className="text-xs" style={{ color: "var(--muted)" }}>Avisar antes de cada entrega e prova:</p>
+        <p className="text-xs" style={{ color: "var(--muted)" }}>Os lembretes ainda não enviam notificações — estas opções só guardam sua preferência. Por enquanto, confira a agenda acima antes de cada entrega e prova. Avisar antes de:</p>
         {([["d3", "3 dias antes"], ["d1", "1 dia antes"], ["h2", "2 horas antes"]] as const).map(([key, label]) => (
           <label key={key} className="mt-2 flex items-center justify-between text-sm font-bold">
             {label}
@@ -762,23 +1018,28 @@ function AgendaTab({ state, update, suggestion, confirmSuggestion, ignoreSuggest
             </label>
           ))}
         </div>
-        <p className="mt-2 text-xs" style={{ color: "var(--muted)" }}>Grade de aulas: seg a sex, a partir das 7h30.</p>
+        {state.plan.length === 0 && <p className="text-sm" style={{ color: "var(--muted)" }}>Nenhum item no plano desta semana.</p>}
+        <p className="mt-2 text-xs" style={{ color: "var(--muted)" }}>Grade de aulas: seg a sex, a partir das 7h30. Quando a semana vencer, o plano é gerado de novo a partir de hoje.</p>
       </section>
     </div>
   );
 }
 
 /* ---------------- Estudar ---------------- */
-function StudyTab({ state, update, topic, setTopic, mode, setMode, say }: {
+function StudyTab({ state, update, topic, setTopic, mode, setMode, say, onActivity }: {
   state: AppState; update: (fn: (s: AppState) => AppState) => void;
   topic: string; setTopic: (v: string) => void;
   mode: "quiz" | "flash" | "discursiva" | "simulado" | "mapa" | "tutor";
   setMode: (v: "quiz" | "flash" | "discursiva" | "simulado" | "mapa" | "tutor") => void;
-  say: (m: string) => void;
+  say: (m: string) => void; onActivity: () => void;
 }) {
   const topicObj = state.topics.find((t) => t.id === topic) || state.topics[0];
-  const quizFor = topic === "divisao" ? QUIZ_DIVISAO : topic === "genetica" ? QUIZ_GENETICA : QUIZ_FUNCOES;
-  const flashFor = topic === "divisao" ? FLASH_DIVISAO : topic === "genetica" ? FLASH_GENETICA : FLASH_FUNCOES;
+  // Conteúdo pronto só existe para os 3 assuntos de exemplo. Para qualquer
+  // outro assunto (ex.: turma real sincronizada), NÃO cair no quiz de outro
+  // assunto — mostrar que ainda não há conteúdo pronto.
+  const quizFor = topic === "divisao" ? QUIZ_DIVISAO : topic === "genetica" ? QUIZ_GENETICA : topic === "funcoes" ? QUIZ_FUNCOES : null;
+  const flashFor = topic === "divisao" ? FLASH_DIVISAO : topic === "genetica" ? FLASH_GENETICA : topic === "funcoes" ? FLASH_FUNCOES : null;
+  const hasOwnContent = quizFor !== null;
   const isDivisao = topic === "divisao";
   // Sem assuntos (ex.: dados de exemplo removidos após a sincronização e
   // nenhuma matéria real mapeada ainda) — não quebrar a aba.
@@ -810,16 +1071,16 @@ function StudyTab({ state, update, topic, setTopic, mode, setMode, say }: {
         ))}
       </div>
 
-      {mode === "quiz" && <QuizRunner key={topic} title={`Quiz — ${topicObj.name}`} questions={quizFor} quizKey={topic} state={state} update={update} />}
-      {mode === "simulado" && <QuizRunner key="simulado" title="Simulado misto — Biologia + Matemática" questions={SIMULADO} quizKey="simulado" state={state} update={update} timed seconds={20 * 60} />}
-      {mode === "flash" && <FlashDeck key={topic} cards={flashFor} say={say} />}
+      {mode === "quiz" && (hasOwnContent ? <QuizRunner key={topic} title={`Quiz — ${topicObj.name}`} questions={quizFor!} quizKey={topic} state={state} update={update} onFinish={onActivity} /> : <p className="card p-4 text-sm leading-relaxed">Ainda não há quiz pronto para <b>{topicObj.name}</b> — use o resumo/Explique simples abaixo e revise o material da matéria. Os quizzes prontos hoje são os dos assuntos de exemplo (Divisão celular, Genética mendeliana e Funções).</p>)}
+      {mode === "simulado" && <QuizRunner key="simulado" title="Simulado misto — Biologia + Matemática" questions={SIMULADO} quizKey="simulado" state={state} update={update} onFinish={onActivity} timed seconds={20 * 60} />}
+      {mode === "flash" && (hasOwnContent ? <FlashDeck key={topic} cards={flashFor!} say={say} /> : <p className="card p-4 text-sm leading-relaxed">Ainda não há flashcards prontos para <b>{topicObj.name}</b> — use o resumo/Explique simples abaixo e revise o material da matéria.</p>)}
       {mode === "discursiva" && (isDivisao ? <Discursiva /> : <p className="card p-4 text-sm">A discursiva guiada está disponível para <b>Divisão celular</b>. Escolha esse assunto acima.</p>)}
       {mode === "mapa" && (isDivisao ? <MindMap node={MINDMAP_DIVISAO} /> : <p className="card p-4 text-sm">O mapa mental está disponível para <b>Divisão celular</b>. Escolha esse assunto acima.</p>)}
       {mode === "tutor" && (isDivisao ? <Tutor /> : <p className="card p-4 text-sm">O modo Tutor guiado está disponível para <b>Divisão celular</b>. Escolha esse assunto acima.</p>)}
 
       <section className="card p-4">
         <h3 className="text-base font-black">Explique simples</h3>
-        <p className="mt-1 text-sm leading-relaxed">{EXPLIQUE_SIMPLES[topic] || "Escolha um assunto acima."}</p>
+        <p className="mt-1 text-sm leading-relaxed">{EXPLIQUE_SIMPLES[topic] || `Ainda não há um resumo simples pronto para ${topicObj.name}. Revise o material da matéria em Matérias → Materiais e volte aqui depois da próxima sincronização.`}</p>
       </section>
       <section className="card p-4">
         <h3 className="text-base font-black">Ajuda com atividade</h3>
@@ -829,9 +1090,10 @@ function StudyTab({ state, update, topic, setTopic, mode, setMode, say }: {
   );
 }
 
-function QuizRunner({ title, questions, quizKey, state, update, timed, seconds }: {
+function QuizRunner({ title, questions, quizKey, state, update, timed, seconds, onFinish }: {
   title: string; questions: QuizQ[]; quizKey: string; state: AppState;
   update: (fn: (s: AppState) => AppState) => void; timed?: boolean; seconds?: number;
+  onFinish?: () => void;
 }) {
   const [idx, setIdx] = useState(0);
   const [picked, setPicked] = useState<number | null>(null);
@@ -840,11 +1102,27 @@ function QuizRunner({ title, questions, quizKey, state, update, timed, seconds }
   const [left, setLeft] = useState(seconds || 0);
   const total = questions.length;
   const q = questions[idx];
+  const bestRecorded = useRef(false);
+  const recordBest = (finalScore: number) => {
+    if (bestRecorded.current) return;
+    bestRecorded.current = true;
+    update((s) => ({ ...s, quizBest: { ...s.quizBest, [quizKey]: Math.max(s.quizBest[quizKey] || 0, finalScore) } }));
+    onFinish?.();
+  };
   useEffect(() => {
     if (!timed || done) return;
-    const t = setInterval(() => setLeft((v) => { if (v <= 1) { setDone(true); return 0; } return v - 1; }), 1000);
+    const t = setInterval(() => setLeft((v) => Math.max(0, v - 1)), 1000);
     return () => clearInterval(t);
   }, [timed, done]);
+  // Tempo esgotado: encerrar e gravar o melhor resultado com o placar atual
+  // (fora do updater de setLeft — nunca chamar setDone dentro dele).
+  useEffect(() => {
+    if (timed && left === 0 && !done) {
+      recordBest(score);
+      setDone(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timed, left, done]);
   const best = state.quizBest[quizKey];
   const pick = (i: number) => {
     if (picked !== null) return;
@@ -853,9 +1131,10 @@ function QuizRunner({ title, questions, quizKey, state, update, timed, seconds }
   };
   const next = () => {
     if (idx + 1 >= total) {
-      const finalScore = score + (picked === q.answer ? 1 : 0);
+      // pick() já somou o acerto da questão atual ao score — usar o score
+      // como está (somar de novo aqui inflava 10/10 para 11/10).
+      recordBest(score);
       setDone(true);
-      update((s) => ({ ...s, quizBest: { ...s.quizBest, [quizKey]: Math.max(s.quizBest[quizKey] || 0, finalScore) } }));
     } else { setIdx(idx + 1); setPicked(null); }
   };
   const restart = () => { setIdx(0); setPicked(null); setScore(0); setDone(false); setLeft(seconds || 0); };
@@ -877,7 +1156,7 @@ function QuizRunner({ title, questions, quizKey, state, update, timed, seconds }
         {timed && <span className="rounded-full bg-[#FDECEC] px-2 py-1 text-xs font-black text-[#E5484D]">⏱ {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}</span>}
       </div>
       <p className="mt-1 text-xs font-bold">Questão {idx + 1} de {total} · Acertos: {score}</p>
-      <div className="mt-1 h-2 overflow-hidden rounded-full bg-[#E4E8F0]"><div className="h-full bg-[#1D6FF2]" style={{ width: `${(idx / total) * 100}%` }} /></div>
+      <div className="mt-1 h-2 overflow-hidden rounded-full bg-[#E4E8F0]"><div className="h-full bg-[#1D6FF2]" style={{ width: `${((idx + 1) / total) * 100}%` }} /></div>
       <p className="mt-3 text-[15px] font-bold leading-snug">{q.q}</p>
       <div className="mt-3 space-y-2">
         {q.options.map((opt, i) => {
@@ -996,9 +1275,12 @@ function Tutor() {
   const [answer, setAnswer] = useState("");
   const [showHint, setShowHint] = useState(false);
   const [replies, setReplies] = useState<string[]>([]);
+  const [warn, setWarn] = useState("");
   const cur = TUTOR_DIVISAO[step];
+  const finished = replies.length >= TUTOR_DIVISAO.length;
   const send = () => {
-    if (!answer.trim()) return;
+    if (answer.trim().length < 2) { setWarn("Escreva ao menos uma tentativa — mesmo curta — antes de avançar."); return; }
+    setWarn("");
     setReplies([...replies, answer.trim()]);
     setAnswer(""); setShowHint(false);
     if (step + 1 < TUTOR_DIVISAO.length) setStep(step + 1);
@@ -1013,33 +1295,42 @@ function Tutor() {
           className="min-w-0 flex-1 rounded-xl border px-3 py-2 text-sm" style={{ borderColor: "var(--border)", background: "var(--card)" }} />
         <button onClick={send} className="btn-primary shrink-0 rounded-xl px-4 py-2 text-sm font-black text-white">Responder</button>
       </div>
+      {warn && <p className="mt-2 text-xs font-bold text-[#E5484D]">{warn}</p>}
       <button onClick={() => setShowHint(!showHint)} className="mt-2 text-xs font-bold text-[#1D6FF2]">{showHint ? "Esconder dica" : "💡 Preciso de uma dica"}</button>
       {showHint && <p className="mt-1 rounded-xl bg-[#FFF3D6] p-2 text-sm text-[#8A5A00]">Dica: {cur.hint}</p>}
-      {replies.length > 0 && <p className="mt-2 text-xs" style={{ color: "var(--muted)" }}>Você já respondeu {replies.length} passo(s). {step + 1 >= TUTOR_DIVISAO.length ? "Parabéns — você percorreu todo o raciocínio! Revise com o quiz." : "Continue: o próximo passo depende do que você acabou de pensar."}</p>}
+      {replies.length > 0 && (
+        <div className="mt-3 space-y-1.5">
+          <p className="text-xs font-black" style={{ color: "var(--muted)" }}>Suas respostas ({replies.length}/{TUTOR_DIVISAO.length}):</p>
+          {replies.map((r, i) => <p key={i} className="text-sm"><b>Passo {i + 1}:</b> {r}</p>)}
+          <p className="text-xs" style={{ color: "var(--muted)" }}>{finished ? "Parabéns — você percorreu todo o raciocínio com respostas em todos os passos! Revise com o quiz." : "Continue: o próximo passo depende do que você acabou de pensar."}</p>
+        </div>
+      )}
     </div>
   );
 }
 
 /* ---------------- Perfil ---------------- */
-function ProfileTab({ state, update, exportData, wipeAll, removeDemo, showConnect, setShowConnect, auth, syncing, syncInfo, onLogin, onSync }: {
+function ProfileTab({ state, update, exportData, wipeAll, removeDemo, showConnect, setShowConnect, auth, syncing, syncInfo, onLogin, onSync, onLogout }: {
   state: AppState; update: (fn: (s: AppState) => AppState) => void;
   exportData: () => void; wipeAll: () => void; removeDemo: () => void; showConnect: boolean; setShowConnect: (v: boolean) => void;
   auth: AuthStatus | null; syncing: boolean; syncInfo: SyncResult | null;
-  onLogin: () => void; onSync: () => void;
+  onLogin: () => void; onSync: () => void; onLogout: () => void;
 }) {
   const [syncStatus, setSyncStatus] = useState<string>("");
   const checkSync = async () => {
     try {
       const r = await fetch("/api/sync");
       const j = await r.json();
-      setSyncStatus(`${j.mode === "demo" ? "Modo demonstração" : j.mode} — ${j.message || ""} Última sincronização: ${j.lastSync || "nunca"}.`);
+      const modeLabel = j.mode === "demo" ? "Modo demonstração" : j.mode === "connected" ? "Conectado" : j.mode === "configured" ? "Configurado — login pendente" : String(j.mode || "");
+      const last = j.lastSync ? relTime(j.lastSync) : "nunca";
+      setSyncStatus(`${modeLabel} — ${j.message || ""} Última sincronização: ${last}.`);
     } catch { setSyncStatus("Não foi possível consultar o status de sincronização."); }
   };
   return (
     <div className="space-y-3">
       <h2 className="px-1 text-lg font-black">Perfil</h2>
       <section className="card p-4">
-        <p className="text-base font-black">Aluno · 2º ano B</p>
+        <p className="text-base font-black">{auth?.connected && auth.email ? auth.email : "Conta do Classroom"}</p>
         {auth?.connected ? (
           <>
             <p className="mt-1 inline-block rounded-full bg-[#E6F7EE] px-3 py-1 text-xs font-black text-[#1FA36B]">✅ Conectado como {auth.email}</p>
@@ -1048,21 +1339,21 @@ function ProfileTab({ state, update, exportData, wipeAll, removeDemo, showConnec
               <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Turmas: {syncInfo.courses.map((c) => c.name).join(", ")}</p>
             )}
             <div className="mt-3 flex gap-2">
-              <button onClick={onSync} disabled={syncing} className="btn-primary flex-1 rounded-full px-4 py-2 text-sm font-black text-white disabled:opacity-50">{syncing ? "Sincronizando..." : "🔄 Sincronizar agora"}</button>
-              <a href="/api/auth/logout" className="rounded-full border px-4 py-2 text-sm font-bold" style={{ borderColor: "var(--border)" }}>Sair</a>
+              <button onClick={onSync} disabled={syncing} className="btn-primary min-h-11 flex-1 rounded-full px-4 py-2 text-sm font-black text-white disabled:opacity-50">{syncing ? "Sincronizando..." : "🔄 Sincronizar agora"}</button>
+              <button onClick={onLogout} className="min-h-11 rounded-full border px-4 py-2 text-sm font-bold" style={{ borderColor: "var(--border)" }}>Sair</button>
             </div>
           </>
         ) : (
           <>
             <p className="mt-1 inline-block rounded-full bg-[#FFF3D6] px-3 py-1 text-xs font-black text-[#8A5A00]">Não conectado — modo demonstração</p>
             <p className="mt-2 text-sm" style={{ color: "var(--muted)" }}>Os dados exibidos são de exemplo, para testar o app. Nada aqui veio do seu Classroom de verdade.</p>
-            <button onClick={onLogin} className="btn-primary mt-3 w-full rounded-full px-4 py-2.5 text-sm font-black text-white">Entrar com a conta Google (escola)</button>
+            <button onClick={onLogin} disabled={auth === null} className="btn-primary mt-3 min-h-11 w-full rounded-full px-4 py-2.5 text-sm font-black text-white disabled:opacity-50">{auth === null ? "Carregando…" : "Entrar com a conta Google"}</button>
             {auth && !auth.googleConfigured && (
               <p className="mt-2 text-xs font-bold text-[#8A5A00]">⚠️ As credenciais do Google ainda não foram configuradas. Siga o passo a passo abaixo — o login real só funciona depois disso.</p>
             )}
           </>
         )}
-        <p className="mt-2 text-sm">🔥 Sequência: {state.streak.length} dias estudados ({state.streak.map((d) => fmtDayMonth(d)).join(", ")})</p>
+        <p className="mt-2 text-sm">🔥 Sequência: {computeStreak(state)} dia(s) seguidos de uso real (plano concluído ou quiz finalizado).</p>
         <button onClick={checkSync} className="mt-2 rounded-full border px-3 py-1.5 text-xs font-bold" style={{ borderColor: "var(--border)" }}>Verificar status da sincronização</button>
         {syncStatus && <p className="mt-2 text-xs">{syncStatus}</p>}
       </section>
@@ -1079,21 +1370,21 @@ function ProfileTab({ state, update, exportData, wipeAll, removeDemo, showConnec
             <p className="font-bold">Passo a passo resumido — só Google Classroom:</p>
             <ol className="list-decimal space-y-1 pl-5">
               <li>No <b>Google Cloud Console</b> (console.cloud.google.com), crie um projeto e ative <b>apenas a Classroom API</b> (Drive API é opcional, só para baixar anexos).</li>
-              <li>Configure a <b>tela de consentimento OAuth em modo de teste</b> e cadastre o seu e-mail de aluno como <b>usuário de teste</b> — isso dispensa a verificação do Google para uso pessoal. Em <b>Google Auth Platform → Acesso a dados</b>, adicione também os escopos de identidade <code>openid</code>, <code>email</code> e <code>profile</code> — sem eles o Google não devolve o seu e-mail e o login falha.</li>
+              <li>Configure a <b>tela de consentimento OAuth em modo de teste</b> e cadastre o seu e-mail da conta Google como <b>usuário de teste</b> — isso dispensa a verificação do Google para uso pessoal. Em <b>Google Auth Platform → Acesso a dados</b>, adicione também os escopos de identidade <code>openid</code>, <code>email</code> e <code>profile</code> — sem eles o Google não devolve o seu e-mail e o login falha.</li>
               <li>Crie credenciais <b>OAuth 2.0 — Aplicativo da Web</b>: origem autorizada <code>https://estuda-micaelmarques380-3161s-projects.vercel.app</code> e redirecionamento <code>https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback</code>.</li>
               <li>Copie o <b>Client ID</b> e o <b>Client Secret</b> e gere a <code>ENCRYPTION_KEY</code> (32 bytes em base64).</li>
-              <li>No Vercel (projeto <b>estuda-</b> → Settings → Environment Variables, Production), preencha <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, <code>GOOGLE_REDIRECT_URI</code>, <code>NEXTAUTH_URL</code> e <code>ENCRYPTION_KEY</code>. Supabase (<code>SUPABASE_URL</code>, <code>SUPABASE_ANON_KEY</code>, <code>SUPABASE_SERVICE_ROLE_KEY</code>) é opcional — sem ele, a sessão fica no cookie seguro do navegador.</li>
+              <li>No Vercel (projeto <b>estuda-</b> → Settings → Environment Variables, Production), preencha <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, <code>GOOGLE_REDIRECT_URI</code> e <code>ENCRYPTION_KEY</code>. Não há NextAuth nem provedor de IA neste app — não configure <code>NEXTAUTH_URL</code>, <code>AI_PROVIDER</code> nem <code>AI_API_KEY</code>. O Supabase é opcional e fica pendente de propósito (ver README) — sem ele, a sessão fica no cookie seguro do navegador.</li>
               <li>Faça o <b>redeploy</b> no Vercel para as variáveis valerem.</li>
-              <li>Volte aqui e toque em <b>Entrar com a conta Google (escola)</b>, escolha a <b>conta da escola</b> (a mesma do Classroom) e aceite os <b>9 escopos de leitura</b> (3 de identidade + 6 do Classroom).</li>
+              <li>Volte aqui e toque em <b>Entrar com a conta Google</b>, escolha a <b>conta do Classroom</b> (a mesma que abre suas turmas em classroom.google.com) e aceite os <b>9 escopos de leitura</b> (3 de identidade + 6 do Classroom).</li>
               <li>Confirme a primeira sincronização e confira se as turmas e atividades apareceram.</li>
             </ol>
             <p className="text-sm"><b>Escopos pedidos (só leitura — 9 no total):</b> identidade: <code>openid</code>, <code>email</code>, <code>profile</code> (só para saber qual conta entrou); Classroom: classroom.courses.readonly, classroom.coursework.me.readonly, classroom.courseworkmaterials.readonly, classroom.announcements.readonly, classroom.topics.readonly, classroom.student-submissions.me.readonly.</p>
             <p className="text-sm"><b>O que o app lê:</b> turmas, atividades, materiais, avisos e suas entregas/notas. <b>O que NUNCA faz:</b> publicar, entregar ou alterar nada no Classroom.</p>
-            <p className="rounded-xl bg-[#FDECEC] p-3 text-sm font-semibold text-[#8A1F22]">⚠️ Se der “acesso bloqueado” ou “app não verificado”: a conta da escola pode bloquear apps externos. Peça liberação à TI da escola ou use o modo manual por upload de arquivos.</p>
+            <p className="rounded-xl bg-[#FDECEC] p-3 text-sm font-semibold text-[#8A1F22]">⚠️ Se der “acesso bloqueado” ou “app não verificado” (erro 403): o Google recusou o acesso — confira se a conta é a mesma do Classroom. Se continuar bloqueado, peça liberação para apps externos ou use o modo manual por upload de arquivos.</p>
             <p className="text-sm"><b>Alternativa sem conexão:</b> modo manual — envie PDFs e fotos do caderno na Biblioteca de cada matéria.</p>
             <a href="https://github.com/Micael07/estuda-/blob/main/COMO_SINCRONIZAR_CLASSROOM.md" target="_blank" rel="noreferrer" className="font-bold text-[#1D6FF2]">📄 Guia completo: COMO_SINCRONIZAR_CLASSROOM.md</a>
             <div className="flex flex-wrap gap-2 pt-1">
-              <button onClick={onLogin} className="btn-primary rounded-full px-4 py-2 text-sm font-black text-white">Entrar com a conta Google</button>
+              <button onClick={onLogin} disabled={auth === null} className="btn-primary min-h-11 rounded-full px-4 py-2 text-sm font-black text-white disabled:opacity-50">{auth === null ? "Carregando…" : "Entrar com a conta Google"}</button>
               <button onClick={() => setShowConnect(false)} className="rounded-full border px-4 py-2 text-xs font-bold" style={{ borderColor: "var(--border)" }}>Esconder passos</button>
             </div>
             <p className="text-xs" style={{ color: "var(--muted)" }}>Sem credenciais configuradas, o login abre este passo a passo em vez de um erro seco — a conexão nunca é inventada.</p>
@@ -1109,7 +1400,7 @@ function ProfileTab({ state, update, exportData, wipeAll, removeDemo, showConnec
         <label className="flex items-center justify-between gap-2 text-sm font-bold">Resumo diário
           <input type="time" value={state.dailySummaryTime} onChange={(e) => update((s) => ({ ...s, dailySummaryTime: e.target.value }))} className="rounded-lg border px-2 py-1 text-sm" style={{ borderColor: "var(--border)", background: "var(--card)" }} />
         </label>
-        <p className="text-xs" style={{ color: "var(--muted)" }}>O resumo do dia é gerado a partir das suas entregas e provas — hoje, às {state.dailySummaryTime}.</p>
+        <p className="text-xs" style={{ color: "var(--muted)" }}>O resumo do dia é mostrado ao abrir o app, a partir das suas entregas e provas. Não há envio automático às {state.dailySummaryTime} — esse horário é só uma preferência guardada, pois o app ainda não envia notificações.</p>
       </section>
 
       <section className="card space-y-2 p-4">
@@ -1117,18 +1408,22 @@ function ProfileTab({ state, update, exportData, wipeAll, removeDemo, showConnec
         <button onClick={exportData} className="w-full rounded-full border px-4 py-2.5 text-sm font-bold" style={{ borderColor: "var(--border)" }}>⬇️ Exportar dados (JSON)</button>
         {hasDemoData(state) && (
           <>
-            <button onClick={removeDemo} className="w-full rounded-full border px-4 py-2.5 text-sm font-bold" style={{ borderColor: "var(--border)" }}>🧹 Remover dados de exemplo</button>
-            <p className="text-xs" style={{ color: "var(--muted)" }}>Remove só as matérias de demonstração (Biologia, Matemática, Português e História de exemplo) e seus itens. Suas turmas reais do Classroom e seus dados não são afetados. Após a sincronização, os exemplos já saem sozinhos.</p>
+            <button onClick={removeDemo} disabled={!hasRealSubjects(state)} className="w-full rounded-full border px-4 py-2.5 text-sm font-bold disabled:opacity-50" style={{ borderColor: "var(--border)" }}>🧹 Remover dados de exemplo</button>
+            {hasRealSubjects(state) ? (
+              <p className="text-xs" style={{ color: "var(--muted)" }}>Remove só as matérias de demonstração (Biologia, Matemática, Português e História de exemplo) e seus itens. Seus arquivos enviados NÃO são apagados — passam para a primeira turma real. Suas turmas reais do Classroom não são afetadas. Após a sincronização, os exemplos já saem sozinhos.</p>
+            ) : (
+              <p className="text-xs font-bold text-[#8A5A00]">Para remover os exemplos, sincronize primeiro: sem nenhuma turma real, o app ficaria vazio. Entre com a conta do Classroom e toque em “Sincronizar agora”.</p>
+            )}
           </>
         )}
         <button onClick={wipeAll} className="w-full rounded-full bg-[#FDECEC] px-4 py-2.5 text-sm font-black text-[#E5484D]">🗑️ Apagar tudo</button>
-        <p className="text-xs" style={{ color: "var(--muted)" }}>Apagar tudo remove os dados deste aparelho (localStorage) e recarrega a demonstração. Nada é enviado ao Classroom.</p>
+        <p className="text-xs" style={{ color: "var(--muted)" }}>Apagar tudo remove os dados deste aparelho (localStorage), encerra a sessão do Google e recarrega a demonstração. Nada é enviado ao Classroom.</p>
       </section>
 
       <section className="card p-4">
         <h3 className="text-base font-black">Sobre e privacidade</h3>
         <p className="mt-1 text-sm leading-relaxed">Estuda+ só lê o Classroom — nunca publica, entrega ou altera nada em seu nome. Escopos de leitura apenas. Em modo demonstração, nenhum dado sai do seu aparelho.</p>
-        <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Versão 1.2.0 · Produção (Next.js) · PWA instalável · Login Google (só Classroom)</p>
+        <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Versão 1.3.0 · Produção (Next.js) · PWA instalável · Login Google (só Classroom)</p>
       </section>
     </div>
   );

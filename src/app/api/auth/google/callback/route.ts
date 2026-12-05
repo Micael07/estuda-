@@ -61,7 +61,7 @@ export async function GET(req: NextRequest) {
       return redirectTo(req, "/?auth=error&reason=exchange");
     }
 
-    // E-mail da conta que acabou de entrar (deve ser a conta da escola).
+    // E-mail da conta que acabou de entrar (deve ser a conta do Classroom).
     // Três tentativas, nesta ordem — só falha se as três falharem:
     // (a) userinfo do Google (precisa dos escopos openid/email/profile);
     // (b) perfil do Classroom (GET userProfiles/me — funciona com os
