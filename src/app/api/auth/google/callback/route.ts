@@ -1,32 +1,45 @@
+import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 import { encryptToken } from "@/lib/crypto";
+import {
+  setSessionCookie,
+  saveRefreshTokenToSupabase,
+  type SessionData,
+} from "@/lib/session";
 
-// GET /api/auth/google/callback?code=... — troca o code por tokens.
-// Sem credenciais configuradas, retorna 503 (nunca inventa uma conexão).
-// Com credenciais, o refresh token deve ser cifrado com ENCRYPTION_KEY e
-// guardado no Supabase (tabela User) — nunca em texto claro nem no cliente.
+// GET /api/auth/google/callback?code=...&state=... — troca o code por tokens,
+// cifra o refresh token (AES-256-GCM), persiste a sessão e redireciona para
+// o app já logado (/?login=ok), onde a primeira sincronização é disparada.
+// Erros viram redirecionamento para /?auth=error&reason=... — nunca JSON
+// seco na tela do aluno.
+function redirectTo(req: NextRequest, path: string) {
+  return NextResponse.redirect(new URL(path, req.url));
+}
+
 export async function GET(req: NextRequest) {
   const code = req.nextUrl.searchParams.get("code");
   const error = req.nextUrl.searchParams.get("error");
+  const state = req.nextUrl.searchParams.get("state");
+  const jar = await cookies();
+  const expectedState = jar.get("estuda_oauth_state")?.value;
+  jar.delete("estuda_oauth_state");
+
   if (error) {
-    return NextResponse.json({ error: "oauth_denied", message: `O login foi negado pelo Google: ${error}.` }, { status: 400 });
+    return redirectTo(req, `/?auth=error&reason=denied&detail=${encodeURIComponent(error)}`);
+  }
+  if (!state || !expectedState || state !== expectedState) {
+    return redirectTo(req, "/?auth=error&reason=state");
   }
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
   const redirectUri = process.env.GOOGLE_REDIRECT_URI;
   if (!clientId || !clientSecret || !redirectUri) {
-    return NextResponse.json(
-      {
-        error: "google_oauth_not_configured",
-        message:
-          "Credenciais do Google não configuradas. Configure GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI e ENCRYPTION_KEY no .env.local. O app continua em modo demonstração.",
-      },
-      { status: 503 }
-    );
+    return redirectTo(req, "/?auth=error&reason=not_configured");
   }
   if (!code) {
-    return NextResponse.json({ error: "missing_code", message: "Parâmetro 'code' ausente na URL de retorno do Google." }, { status: 400 });
+    return redirectTo(req, "/?auth=error&reason=missing_code");
   }
+
   try {
     const res = await fetch("https://oauth2.googleapis.com/token", {
       method: "POST",
@@ -39,22 +52,53 @@ export async function GET(req: NextRequest) {
         grant_type: "authorization_code",
       }),
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      return NextResponse.json({ error: "token_exchange_failed", message: "O Google recusou a troca do código por tokens.", detail: data?.error_description || data?.error }, { status: 502 });
+      return redirectTo(req, "/?auth=error&reason=exchange");
     }
-    // Cifra o refresh token antes de qualquer persistência (não o devolve ao cliente).
+    const accessToken = String(data.access_token || "");
+    if (!accessToken) {
+      return redirectTo(req, "/?auth=error&reason=exchange");
+    }
+
+    // E-mail da conta que acabou de entrar (deve ser a conta da escola).
+    const meRes = await fetch(
+      "https://www.googleapis.com/oauth2/v2/userinfo",
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    const me = await meRes.json().catch(() => ({}));
+    const email = String(me?.email || "");
+    if (!email) {
+      return redirectTo(req, "/?auth=error&reason=userinfo");
+    }
+
+    // Cifra o refresh token ANTES de qualquer persistência.
     let encryptedRefreshToken: string | null = null;
-    if (data.refresh_token) encryptedRefreshToken = encryptToken(String(data.refresh_token));
-    return NextResponse.json({
-      ok: true,
-      message:
-        "Login concluído. O refresh token foi cifrado (AES-256-GCM) e deve ser salvo no Supabase — próximo passo: persistir em User.google_refresh_token_encrypted e rodar a primeira sincronização (POST /api/sync).",
-      hasRefreshToken: Boolean(data.refresh_token),
-      encryptedRefreshTokenStored: Boolean(encryptedRefreshToken),
-      expiresIn: data.expires_in,
-    });
-  } catch (e) {
-    return NextResponse.json({ error: "token_exchange_error", message: "Falha de rede ao trocar o código por tokens.", detail: String(e) }, { status: 502 });
+    if (data.refresh_token) {
+      try {
+        encryptedRefreshToken = encryptToken(String(data.refresh_token));
+      } catch {
+        return redirectTo(req, "/?auth=error&reason=encryption");
+      }
+      // Supabase, quando configurado (best-effort: o login não depende dele).
+      await saveRefreshTokenToSupabase(email, encryptedRefreshToken);
+    }
+
+    const session: SessionData = {
+      email,
+      refreshToken: data.refresh_token ? String(data.refresh_token) : null,
+      accessToken,
+      accessExpiresAt: Date.now() + Number(data.expires_in || 3600) * 1000,
+      lastSync: null,
+      syncSummary: null,
+    };
+    try {
+      await setSessionCookie(session);
+    } catch {
+      return redirectTo(req, "/?auth=error&reason=encryption");
+    }
+    return redirectTo(req, "/?login=ok");
+  } catch {
+    return redirectTo(req, "/?auth=error&reason=exchange");
   }
 }

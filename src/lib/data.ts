@@ -319,6 +319,15 @@ export const OAUTH_SCOPES = [
   "https://www.googleapis.com/auth/classroom.announcements.readonly",
   "https://www.googleapis.com/auth/classroom.topics.readonly",
   "https://www.googleapis.com/auth/classroom.student-submissions.me.readonly",
+];
+
+// Escopos OPCIONAIS — não são pedidos no login padrão (só Classroom).
+// Drive.readonly só serve para baixar anexos (Docs/Slides/PDF/imagens);
+// calendar.readonly só para ler o calendário da turma. Ative-os no
+// Google Cloud apenas se quiser esses recursos — ver COMO_SINCRONIZAR_CLASSROOM.md.
+export const OAUTH_SCOPES_DRIVE_OPTIONAL = [
   "https://www.googleapis.com/auth/drive.readonly",
+];
+export const OAUTH_SCOPES_CALENDAR_OPTIONAL = [
   "https://www.googleapis.com/auth/calendar.readonly",
 ];
