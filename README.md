@@ -151,6 +151,8 @@ Escopos usados (somente leitura): `classroom.courses.readonly`, `classroom.cours
 
 ## 13. Como publicar no Vercel
 
+**Publicado em 2026-12-05:** https://estuda-micaelmarques380-3161s-projects.vercel.app/ (projeto Vercel `estuda-`, deploy automático a cada push na branch `main` do repositório `Micael07/estuda-`; framework Next.js, Node 22.x, sem proteção SSO — a URL abre direto). Para republicar, basta dar push na `main`.
+
 1. Suba o conteúdo de `~/workspace/estuda-plus/` para o repositório **novo** `Micael07/estuda-` (não toque em nenhum outro repositório).
 2. No Vercel: **Add New → Project → Import** o repositório `Micael07/estuda-` (framework Next.js, detectado automaticamente).
 3. **Sem variáveis de ambiente obrigatórias** para o modo demonstração — o app funciona sem nenhuma variável. Adicione as do `.env.example` só quando for ativar a sincronização real.
