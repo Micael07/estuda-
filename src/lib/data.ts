@@ -312,7 +312,17 @@ export const EXPLIQUE_SIMPLES: Record<string, string> = {
     "Uma função é uma máquina: entra um número x, sai um número f(x). Na função afim, f(x) = ax + b, o 'a' diz se a reta sobe ou desce e o 'b' diz onde ela cruza o eixo vertical.",
 };
 
+// Escopos de identidade — OBRIGATÓRIOS no login, mesmo o app sendo "só
+// Classroom". Sem `openid`, `email` e `profile` o Google não devolve o
+// e-mail da conta no userinfo (nem no id_token), e o callback não consegue
+// identificar quem entrou — o login falha com erro "userinfo" mesmo com o
+// consentimento aceito. São só identidade (quem é a conta); não dão acesso
+// a nenhum dado além do e-mail/nome. Cadastre os 3 em Google Cloud Console
+// > Google Auth Platform > Acesso a dados, junto com os 6 do Classroom.
 export const OAUTH_SCOPES = [
+  "openid",
+  "email",
+  "profile",
   "https://www.googleapis.com/auth/classroom.courses.readonly",
   "https://www.googleapis.com/auth/classroom.coursework.me.readonly",
   "https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly",
