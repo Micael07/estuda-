@@ -45,8 +45,17 @@ Regras: histórico completo — nada some se o professor apagar/editar (marca-se
 
 ## 3. Escopos OAuth 2.0 de leitura (somente leitura)
 
+**9 escopos no total:** 3 de identidade + 6 do Classroom. Os 3 de identidade
+(`openid`, `email`, `profile`) são obrigatórios — sem eles o Google não
+devolve o e-mail da conta e o callback não consegue identificar quem entrou
+(o login falhava com erro "userinfo" mesmo com o consentimento aceito).
+Cadastre os 9 em Google Cloud Console > Google Auth Platform > Acesso a dados.
+
 | Escopo | Para quê |
 |---|---|
+| `openid` | Identidade — saber qual conta entrou |
+| `email` | Ler o e-mail da conta (sem ele, o login não conclui) |
+| `profile` | Nome da conta |
 | `classroom.courses.readonly` | Listar turmas e professores |
 | `classroom.coursework.me.readonly` | Atividades e minhas entregas |
 | `classroom.courseworkmaterials.readonly` | Materiais publicados |
@@ -56,7 +65,7 @@ Regras: histórico completo — nada some se o professor apagar/editar (marca-se
 | `drive.readonly` (opcional) | Baixar/exportar anexos (Docs, Slides, PDF, imagens) — só para anexos |
 | `calendar.readonly` (opcional) | Ler o calendário da turma |
 
-O login pede **somente os 6 escopos do Classroom**; Drive e Calendar são opcionais e não entram no fluxo padrão. Nenhum escopo de escrita no Classroom. Tokens com refresh token guardado criptografado no servidor; RLS no banco; botão "apagar tudo".
+O login pede **os 9 escopos (3 de identidade + 6 do Classroom)**; Drive e Calendar são opcionais e não entram no fluxo padrão. Nenhum escopo de escrita no Classroom. Tokens com refresh token guardado criptografado no servidor; RLS no banco; botão "apagar tudo".
 
 ## 4. Plano de telas (navegação inferior: Início, Matérias, Agenda, Estudar, Perfil)
 
@@ -78,7 +87,7 @@ O login pede **somente os 6 escopos do Classroom**; Drive e Calendar são opcion
 **Guia completo, só Classroom:** [`COMO_SINCRONIZAR_CLASSROOM.md`](COMO_SINCRONIZAR_CLASSROOM.md) — com URLs, cliques, variáveis do Vercel, checklist e erros comuns. Resumo:
 
 1. Criar projeto no Google Cloud Console; ativar **apenas a Classroom API** (Drive API opcional, só para anexos).
-2. Tela de consentimento OAuth: app em **modo de teste**, cadastrar o e-mail do aluno como usuário de teste (dispensa a verificação do Google para uso pessoal).
+2. Tela de consentimento OAuth: app em **modo de teste**, cadastrar o e-mail do aluno como usuário de teste (dispensa a verificação do Google para uso pessoal) e, em **Google Auth Platform → Acesso a dados**, adicionar os escopos de identidade `openid`, `email` e `profile` junto com os 6 do Classroom (9 no total — sem os 3 de identidade o login falha, pois o Google não devolve o e-mail).
 3. Criar credenciais OAuth 2.0 (Aplicativo da Web) com origem autorizada `https://estuda-micaelmarques380-3161s-projects.vercel.app` e redirecionamento `https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback`.
 4. (Opcional) Pub/Sub: criar tópico e registrar push notifications do Classroom; manter o polling de 15 min como garantia.
 5. Variáveis de ambiente no Vercel (projeto `estuda-`, Production): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `NEXTAUTH_URL`, `ENCRYPTION_KEY`, `SYNC_INTERVAL_MINUTES=15` — e, se quiser persistência em nuvem, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`. Depois, redeploy.
@@ -86,7 +95,7 @@ O login pede **somente os 6 escopos do Classroom**; Drive e Calendar são opcion
 ## 6b. Login — como funciona (v1.1.0)
 
 - **Botão visível:** "Entrar com a conta Google (escola)" no topo da tela **Início** e em **Perfil**, com o selo de status sempre visível: "Não conectado — modo demonstração" ou "Conectado como \<email\> — sincronizado há X".
-- **Sessão:** após o callback do Google, o code é trocado por tokens; o refresh token é cifrado (AES-256-GCM, `ENCRYPTION_KEY`) e guardado num cookie httpOnly seguro. Quando o Supabase está configurado, o refresh token cifrado também é salvo em `User.google_refresh_token_encrypted`. Rotas: `/api/auth/google` (início, com `state` anti-CSRF), `/api/auth/google/callback`, `/api/auth/status` (conectado/e-mail/última sync) e `/api/auth/logout` (apaga a sessão).
+- **Sessão:** após o callback do Google, o code é trocado por tokens; o e-mail da conta é obtido em 3 tentativas (userinfo → perfil do Classroom `userProfiles/me` → e-mail do `id_token`); o refresh token é cifrado (AES-256-GCM, `ENCRYPTION_KEY`) e guardado num cookie httpOnly seguro. Quando o Supabase está configurado, o refresh token cifrado também é salvo em `User.google_refresh_token_encrypted`. Rotas: `/api/auth/google` (início, com `state` anti-CSRF), `/api/auth/google/callback`, `/api/auth/status` (conectado/e-mail/última sync) e `/api/auth/logout` (apaga a sessão).
 - **Sem credenciais:** o botão Entrar não mostra erro seco — abre a tela de conexão com o passo a passo. `/api/auth/google` sem credenciais responde 503 explicativo.
 - **Primeira sincronização:** após o login, o app dispara `POST /api/sync` e mostra "Sincronizando turmas..." e depois "X turmas, Y atividades importadas". As turmas e atividades reais são fundidas ao estado local (as de demonstração continuam). Sem login, `POST /api/sync` responde 401 em pt-BR; com a conta da escola bloqueando, 403 com a instrução de pedir liberação à TI.
 - **Modo demonstração:** o app nunca trava sem credenciais nem sem login.
@@ -149,14 +158,14 @@ Visual: fonte Nunito auto-hospedada via `next/font` (nenhuma fonte externa), fun
 **Siga o guia completo, só Classroom:** [`COMO_SINCRONIZAR_CLASSROOM.md`](COMO_SINCRONIZAR_CLASSROOM.md) — ele é a referência (URLs, cliques, variáveis do Vercel, checklist e erros comuns). Resumo:
 
 1. **Google Cloud:** crie um projeto; ative **apenas a Classroom API** (Drive API opcional, só para anexos).
-2. **Tela de consentimento OAuth:** app em **modo de teste**; cadastre o e-mail do aluno como **usuário de teste** (dispensa a verificação do Google para uso pessoal).
+2. **Tela de consentimento OAuth:** app em **modo de teste**; cadastre o e-mail do aluno como **usuário de teste** (dispensa a verificação do Google para uso pessoal) e, em **Google Auth Platform → Acesso a dados**, adicione os escopos de identidade `openid`, `email` e `profile` junto com os 6 do Classroom.
 3. **Credenciais:** OAuth 2.0 (Aplicativo da Web) com origem `https://estuda-micaelmarques380-3161s-projects.vercel.app` e redirecionamento `https://estuda-micaelmarques380-3161s-projects.vercel.app/api/auth/google/callback`.
 4. **Variáveis no Vercel** (projeto `estuda-`, Production): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `NEXTAUTH_URL`, `ENCRYPTION_KEY` (32 bytes em base64: `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`), `SYNC_INTERVAL_MINUTES=15`. Depois, **redeploy**.
 5. **Supabase (opcional):** crie um projeto, rode `supabase/schema.sql` no SQL Editor (Postgres + pgvector, RLS por `auth.uid()`), e preencha `SUPABASE_URL`, `SUPABASE_ANON_KEY` e `SUPABASE_SERVICE_ROLE_KEY`. Sem ele, a sessão fica no cookie seguro e a sincronização funciona do mesmo jeito.
 6. **Conectar:** no app, toque em **Entrar com a conta Google (escola)** na tela Início, escolha a conta da escola e aceite somente os escopos de leitura. A primeira sincronização roda sozinha e mostra quantas turmas e atividades foram importadas.
 7. **Risco conhecido:** a conta da escola pode bloquear apps externos — teste o login no primeiro dia; se bloquear, peça liberação à TI ou use o modo manual por upload.
 
-Escopos pedidos no login (somente leitura, só Classroom): `classroom.courses.readonly`, `classroom.coursework.me.readonly`, `classroom.courseworkmaterials.readonly`, `classroom.announcements.readonly`, `classroom.topics.readonly`, `classroom.student-submissions.me.readonly`. Opcionais, fora do fluxo padrão: `drive.readonly` (anexos) e `calendar.readonly` (calendário da turma).
+Escopos pedidos no login (somente leitura — 9 no total: 3 de identidade + 6 do Classroom): `openid`, `email`, `profile`, `classroom.courses.readonly`, `classroom.coursework.me.readonly`, `classroom.courseworkmaterials.readonly`, `classroom.announcements.readonly`, `classroom.topics.readonly`, `classroom.student-submissions.me.readonly`. Opcionais, fora do fluxo padrão: `drive.readonly` (anexos) e `calendar.readonly` (calendário da turma).
 
 ## 13. Como publicar no Vercel
 

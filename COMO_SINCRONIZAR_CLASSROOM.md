@@ -25,16 +25,26 @@ avisos, tópicos e as suas entregas e notas.
 **O app NUNCA:** publica, entrega, altera ou apaga nada no Classroom, em
 nome de nenhum professor ou aluno. Não há nenhum escopo de escrita.
 
-**Escopos pedidos no login (só leitura, do Classroom):**
+**Escopos pedidos no login (só leitura — 9 no total):**
 
 | Escopo | Para quê |
 |---|---|
+| `openid` | Identidade — saber qual conta entrou |
+| `email` | Ler o e-mail da conta (sem ele, o login não conclui) |
+| `profile` | Nome da conta |
 | `classroom.courses.readonly` | Listar turmas e professores |
 | `classroom.coursework.me.readonly` | Atividades e minhas entregas |
 | `classroom.courseworkmaterials.readonly` | Materiais publicados |
 | `classroom.announcements.readonly` | Avisos dos professores |
 | `classroom.topics.readonly` | Tópicos/assuntos das turmas |
 | `classroom.student-submissions.me.readonly` | Status e notas das minhas entregas |
+
+> **Os 3 escopos de identidade são obrigatórios.** Sem `openid`, `email`
+> e `profile` o Google não devolve o e-mail da conta e o login falha com
+> "Não foi possível ler o e-mail da conta Google", mesmo com o consentimento
+> aceito. Cadastre os 9 em **Google Auth Platform → Acesso a dados** (passo 3
+> abaixo). O app tem ainda 2 reservas no callback (perfil do Classroom e
+> `id_token`), mas o caminho certo é pedir os 3 escopos de identidade.
 
 **Opcionais (não são pedidos no login padrão):**
 
@@ -69,9 +79,15 @@ nome de nenhum professor ou aluno. Não há nenhum escopo de escrita.
    - **Nome do app:** `Estuda+`
    - **E-mail de suporte do usuário:** o seu e-mail
    - **E-mail do desenvolvedor:** o seu e-mail
-4. Clique em **Salvar e continuar** nas telas de escopos e de informações
-   (não é preciso adicionar escopos aqui — eles são pedidos na hora do login).
-5. Na tela **Usuários de teste**, clique em **Adicionar usuários** e
+4. Clique em **Salvar e continuar** para ir à tela de escopos.
+5. Na tela **Acesso a dados / Escopos**, clique em **Adicionar ou remover
+   escopos** e marque os 9 escopos da tabela acima — primeiro os 3 de
+   identidade (`openid`, `email`, `profile`) e depois os 6 do Classroom.
+   Se algum não aparecer na busca, use **Adicionar manualmente** e cole o
+   endereço dele. Clique em **Atualizar** e depois em **Salvar e continuar**.
+   (Sem os 3 de identidade, o login falha no final — o Google não devolve
+   o e-mail da conta.)
+6. Na tela **Usuários de teste**, clique em **Adicionar usuários** e
    cadastre **o e-mail da sua conta da escola** — a mesma que você usa no
    Classroom. Depois clique em **Salvar**.
 
@@ -145,10 +161,9 @@ Variáveis novas só valem depois de um novo deploy:
 3. Escolha a **conta da escola** — a mesma do Classroom. Se aparecer outra
    conta, toque em "Usar outra conta" e digite o e-mail da escola.
 4. O Google vai mostrar a tela de permissão. Confira que os escopos são
-   **somente os 6 de leitura do Classroom** listados acima e toque em
+   **os 9 de leitura (3 de identidade + 6 do Classroom)** listados acima e toque em
    **Permitir**. (Se aparecer "O Google não verificou este app", toque em
-   **Avançado → Acessar estuda-plus (não seguro)** — é o aviso normal do
-   modo de teste; o app é seu, em modo de teste, com a sua conta.)
+   **Continuar** — é o aviso normal do modo de teste; o app é seu, em modo de teste, com a sua conta.)
 5. O app volta já logado e começa a sincronizar sozinho: você vai ver
    **"Sincronizando turmas..."** e depois
    **"Sincronizado: X turma(s), Y atividade(s) importada(s)."**
@@ -176,6 +191,7 @@ Variáveis novas só valem depois de um novo deploy:
 
 - [ ] Projeto criado no Google Cloud e só a Classroom API ativada.
 - [ ] Tela de consentimento em modo de teste, com o e-mail da escola como usuário de teste.
+- [ ] Os 9 escopos (3 de identidade + 6 do Classroom) adicionados em Google Auth Platform → Acesso a dados.
 - [ ] Credenciais de Aplicativo da Web criadas, com a origem e o redirect exatos.
 - [ ] Variáveis no Vercel (Production) preenchidas e redeploy feito (Ready).
 - [ ] Login feito no app com a conta da escola, escopos de leitura aceitos.
@@ -185,6 +201,7 @@ Variáveis novas só valem depois de um novo deploy:
 
 | Erro / sintoma | O que significa e o que fazer |
 |---|---|
+| **"Não foi possível ler o e-mail da conta Google"** | Os escopos de identidade (`openid`, `email`, `profile`) não estão em **Acesso a dados** no Google Cloud, e as 2 reservas do app (perfil do Classroom e `id_token`) também não devolveram o e-mail. Adicione os 3 escopos em Google Auth Platform → Acesso a dados, salve e entre de novo. |
 | **"Acesso bloqueado" / erro 403 ao sincronizar** | A conta da escola bloqueou apps externos. Peça à TI da escola para liberar o acesso à Classroom API / apps de terceiros para a sua conta. Enquanto isso, continue no modo manual por upload de arquivos. |
 | **"O Google não verificou este app"** | Normal em modo de teste. Toque em **Avançado → Acessar** (o app é seu, com a sua conta). Só continue se for o seu projeto `estuda-plus`. |
 | **"redirect_uri_mismatch" (erro 400)** | A URI de redirecionamento no Google Cloud não é idêntica à do app. Confira o passo 4, item 6, caractere por caractere, e confira a variável `GOOGLE_REDIRECT_URI` no Vercel. |
