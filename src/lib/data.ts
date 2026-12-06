@@ -23,6 +23,11 @@ export interface Topic {
   mastery: number | null; // null = sem medição
   source: string;
 }
+export interface AssignmentStep {
+  id: string;
+  text: string;
+  done: boolean;
+}
 export interface Assignment {
   id: string;
   subjectId: string;
@@ -30,6 +35,21 @@ export interface Assignment {
   // null = sem prazo definido (nunca inventar prazo). dueLabel explica isso.
   dueISO: string | null; // data/hora
   dueLabel: string;
+  // --- v1.4.0: status real vindo do Classroom (via POST /api/sync) ---
+  // Estado da entrega no Classroom: NEW | CREATED | TURNED_IN | RETURNED |
+  // RECLAIMED_BY_STUDENT | null (sem submission devolvida pela API).
+  syncState?: string | null;
+  // Nota lançada pelo professor (assignedGrade) ou rascunho (draftGrade).
+  assignedGrade?: number | null;
+  draftGrade?: number | null;
+  maxPoints?: number | null;
+  late?: boolean; // entrega atrasada segundo o Classroom
+  alternateLink?: string | null; // link da atividade no Classroom
+  description?: string; // enunciado/descrição da atividade
+  // --- v1.4.0: estado local (só neste aparelho, nunca vai ao Classroom) ---
+  doneLocal?: boolean; // "Marcar como feita" (com desfazer)
+  notes?: string; // anotação livre do aluno sobre a atividade
+  steps?: AssignmentStep[]; // checklist de passos criado pelo aluno
 }
 export interface InboxItem {
   id: string;
@@ -138,6 +158,148 @@ export function fmtDayMonth(iso: string): string {
     month: "short",
   });
 }
+
+/* ---------------- v1.4.0: status real da atividade ---------------- */
+// Chave de status exibida em pt-BR. A ordem das regras importa:
+// entrega/devolução do Classroom primeiro, depois atraso, depois o
+// "feita" local, depois prazo, e por fim "sem entrega" (sync sem submission).
+export type AssignmentStatusKey =
+  | "entregue"
+  | "devolvida"
+  | "atrasada"
+  | "feita"
+  | "a-entregar"
+  | "sem-prazo"
+  | "sem-entrega";
+
+export const STATUS_META: Record<
+  AssignmentStatusKey,
+  { label: string; bg: string; fg: string }
+> = {
+  entregue: { label: "Entregue", bg: "#E6F7EE", fg: "#1FA36B" },
+  devolvida: { label: "Devolvida / com nota", bg: "#EAF1FE", fg: "#0F56CE" },
+  atrasada: { label: "Atrasada", bg: "#FDECEC", fg: "#E5484D" },
+  feita: { label: "Feita por você", bg: "#E6F7EE", fg: "#1FA36B" },
+  "a-entregar": { label: "A entregar", bg: "#FFF3D6", fg: "#8A5A00" },
+  "sem-prazo": { label: "Sem prazo", bg: "#F3F5FA", fg: "#6B7686" },
+  "sem-entrega": { label: "Sem entrega", bg: "#F3F5FA", fg: "#6B7686" },
+};
+
+export function assignmentStatus(
+  a: Assignment,
+  todayISO: string
+): AssignmentStatusKey {
+  const st = a.syncState;
+  if (st === "TURNED_IN") return "entregue";
+  if (st === "RETURNED") return "devolvida";
+  if (a.late) return "atrasada";
+  if (a.dueISO && a.dueISO.slice(0, 10) < todayISO && st !== "TURNED_IN" && st !== "RETURNED")
+    return "atrasada";
+  if (a.doneLocal) return "feita";
+  if (!a.dueISO) return "sem-prazo";
+  // Atividade sincronizada sem submission devolvida pela API.
+  if (a.id.startsWith("sync-") && (st === null || st === undefined)) return "sem-entrega";
+  return "a-entregar";
+}
+
+/** Uma atividade conta como "concluída" para o progresso da matéria. */
+export function assignmentIsDone(a: Assignment, todayISO: string): boolean {
+  const k = assignmentStatus(a, todayISO);
+  return k === "entregue" || k === "devolvida" || k === "feita";
+}
+
+/** Progresso da matéria: % de atividades concluídas (0–100, null sem atividades). */
+export function subjectProgress(
+  assignments: Assignment[],
+  todayISO: string
+): number | null {
+  if (assignments.length === 0) return null;
+  const done = assignments.filter((a) => assignmentIsDone(a, todayISO)).length;
+  return Math.round((done / assignments.length) * 100);
+}
+
+/* ---------------- v1.4.0: estudo por atividade real ---------------- */
+export interface ActivityPractice {
+  q: string;
+  check: string[];
+  source: string;
+}
+export interface ActivityStudy {
+  points: string[]; // pontos-chave do enunciado/materiais
+  asks: string; // o que a atividade pede, em uma frase
+  materials: string[]; // títulos dos materiais ligados
+  practice: ActivityPractice[];
+  sourceLabel: string; // "Turma X · material Y"
+}
+
+function splitSentences(text: string): string[] {
+  return text
+    .split(/(?<=[.!?\n])\s+|\n+/)
+    .map((s) => s.replace(/\s+/g, " ").trim())
+    .filter((s) => s.length >= 20 && s.length <= 280);
+}
+function keyTerms(sentence: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  sentence
+    .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .split(/\s+/)
+    .forEach((w) => {
+      const low = w.toLowerCase();
+      if (low.length >= 5 && !seen.has(low)) { seen.add(low); out.push(low); }
+    });
+  return out.slice(0, 4);
+}
+
+/** Gera resumo + exercícios de prática NO APARELHO, a partir do título,
+ * da descrição e dos materiais da atividade real. NÃO inventa conteúdo:
+ * se não houver material suficiente, devolve null e a tela mostra a
+ * mensagem honesta ("ainda não há material suficiente..."). NUNCA gera a
+ * resposta pronta da atividade avaliada: os exercícios são perguntas de
+ * prática SOBRE O ASSUNTO, com critérios de autocorreção extraídos do
+ * próprio enunciado — o aluno responde com as próprias palavras. */
+export function buildActivityStudy(input: {
+  title: string;
+  description: string;
+  materials: { title: string; text: string }[];
+  subjectName: string;
+}): ActivityStudy | null {
+  const desc = (input.description || "").trim();
+  const materialText = input.materials.map((m) => `${m.title} ${m.text || ""}`).join(" ").trim();
+  const allText = `${desc} ${materialText}`.trim();
+  if (allText.length < 120) return null;
+  const sentences = splitSentences(desc.length >= 40 ? desc : allText);
+  if (sentences.length === 0) return null;
+  const points = sentences.slice(0, 5);
+  const asks = sentences[0].length > 140 ? `${sentences[0].slice(0, 137)}…` : sentences[0];
+  const sourceLabel = `${input.subjectName} · ${input.materials.length > 0 ? input.materials[0].title : "enunciado da atividade"}`;
+  const practice: ActivityPractice[] = sentences.slice(0, 3).map((s, i) => {
+    const terms = keyTerms(s);
+    return {
+      q: `Explique com suas palavras: ${s}`,
+      check: [
+        ...(terms.length > 0 ? [`Menciona: ${terms.join(", ")}`] : []),
+        `Liga o ponto ao que a atividade pede (“${input.title}”)`,
+        "Usa um exemplo próprio, sem copiar o enunciado",
+      ],
+      source: sourceLabel,
+    };
+  });
+  // Pergunta-guia final: sempre presente, amarrada ao título.
+  practice.push({
+    q: `Sem olhar o enunciado, resuma em 2 frases o que a atividade “${input.title}” pede para você fazer.`,
+    check: ["Cita o objetivo principal da atividade", "Cita os passos ou o formato da entrega", "Confere depois com o enunciado no Classroom"],
+    source: sourceLabel,
+  });
+  return {
+    points,
+    asks,
+    materials: input.materials.map((m) => m.title).slice(0, 5),
+    practice,
+    sourceLabel,
+  };
+}
+
 
 export function buildSeed(now = new Date()): AppState {
   const today = dayISO(now);

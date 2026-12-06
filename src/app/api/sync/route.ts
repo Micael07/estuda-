@@ -36,8 +36,16 @@ interface SyncActivity {
   courseId: string;
   courseName: string;
   title: string;
+  description: string;
   dueDate: { year: number; month: number; day: number } | null;
   maxPoints: number | null;
+  // v1.4.0 — status real da entrega (studentSubmissions?userId=me).
+  submissionState: string | null; // NEW | CREATED | TURNED_IN | RETURNED | RECLAIMED_BY_STUDENT | null
+  late: boolean;
+  assignedGrade: number | null;
+  draftGrade: number | null;
+  updateTime: string | null;
+  alternateLink: string | null;
 }
 
 interface SyncItem {
@@ -183,6 +191,7 @@ export async function POST() {
   const announcements: SyncItem[] = [];
   let truncated = coursesPage.truncated;
   const failedCourses: string[] = [];
+  let submissionFailures = 0;
 
   await Promise.all(
     courses.map(async (course) => {
@@ -193,18 +202,47 @@ export async function POST() {
           classroomGetAll(`/courses/${encodeURIComponent(course.id)}/announcements`, "announcements", working),
         ]);
         if (cw.truncated || mat.truncated || ann.truncated) truncated = true;
-        cw.items.forEach((w) => {
+        // v1.4.0 — para cada atividade, buscar a entrega do aluno
+        // (studentSubmissions?userId=me, escopo só-leitura
+        // classroom.student-submissions.me.readonly, já pedido no login).
+        // Falha aqui NÃO cancela a atividade nem a turma: a atividade
+        // entra sem status de entrega e o resumo avisa quantas falharam.
+        const submissions = await Promise.all(
+          cw.items.map(async (w) => {
+            const work = w as unknown as { id: string };
+            try {
+              const page = await classroomGetAll(
+                `/courses/${encodeURIComponent(course.id)}/courseWork/${encodeURIComponent(String(work.id))}/studentSubmissions?userId=me`,
+                "studentSubmissions",
+                working
+              );
+              return page.items[0] as Record<string, unknown> | undefined;
+            } catch {
+              submissionFailures++;
+              return undefined;
+            }
+          })
+        );
+        cw.items.forEach((w, idx) => {
           const work = w as unknown as {
             id: string;
             title: string;
+            description?: string;
             dueDate?: { year: number; month: number; day: number };
+            dueTime?: { hours?: number; minutes?: number };
             maxPoints?: number;
+            updateTime?: string;
+            alternateLink?: string;
           };
+          const sub = submissions[idx];
+          const num = (v: unknown): number | null =>
+            typeof v === "number" ? v : null;
           activities.push({
             id: String(work.id),
             courseId: String(course.id),
             courseName: String(course.name),
             title: String(work.title || "Atividade sem título"),
+            description: typeof work.description === "string" ? work.description : "",
             dueDate: work.dueDate
               ? {
                   year: Number(work.dueDate.year),
@@ -214,6 +252,15 @@ export async function POST() {
               : null,
             maxPoints:
               work.maxPoints === undefined ? null : Number(work.maxPoints),
+            submissionState:
+              sub && typeof sub.state === "string" ? String(sub.state) : null,
+            late: sub ? sub.late === true : false,
+            assignedGrade: sub ? num(sub.assignedGrade) : null,
+            draftGrade: sub ? num(sub.draftGrade) : null,
+            updateTime:
+              typeof work.updateTime === "string" ? work.updateTime : null,
+            alternateLink:
+              typeof work.alternateLink === "string" ? work.alternateLink : null,
           });
         });
         mat.items.forEach((m) => {
@@ -272,6 +319,9 @@ export async function POST() {
   if (failedCourses.length > 0) {
     message += ` Não foi possível ler: ${failedCourses.join(", ")}.`;
   }
+  if (submissionFailures > 0) {
+    message += ` ${submissionFailures} entrega(s) ficaram sem status (não foi possível ler o status de entrega) — a atividade continua na lista como "Sem entrega".`;
+  }
 
   return NextResponse.json({
     ok: true,
@@ -290,6 +340,7 @@ export async function POST() {
     announcements,
     truncated,
     failedCourses,
+    submissionFailures,
     lastSync,
   });
 }

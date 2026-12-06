@@ -1,11 +1,12 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AppState, CalEvent, COLOR_OPTIONS, DISCURSIVA_DIVISAO, EXPLIQUE_SIMPLES,
+  AppState, Assignment, CalEvent, COLOR_OPTIONS, DISCURSIVA_DIVISAO, EXPLIQUE_SIMPLES,
   FLASH_DIVISAO, FLASH_FUNCOES, FLASH_GENETICA, Flashcard, MINDMAP_DIVISAO,
   MindNode, QUIZ_DIVISAO, QUIZ_FUNCOES, QUIZ_GENETICA, QuizQ, SIMULADO,
   STORAGE_KEY, MAX_UPLOAD_BYTES, TUTOR_DIVISAO, buildSeed, dayISO, addDays,
-  fmtDateBR, fmtDayMonth,
+  fmtDateBR, fmtDayMonth, assignmentStatus, STATUS_META, subjectProgress,
+  buildActivityStudy,
 } from "@/lib/data";
 
 type Tab = "inicio" | "materias" | "agenda" | "estudar" | "perfil";
@@ -48,8 +49,15 @@ interface SyncActivity {
   courseId: string;
   courseName: string;
   title: string;
+  description: string;
   dueDate: { year: number; month: number; day: number } | null;
   maxPoints: number | null;
+  submissionState: string | null;
+  late: boolean;
+  assignedGrade: number | null;
+  draftGrade: number | null;
+  updateTime: string | null;
+  alternateLink: string | null;
 }
 interface SyncItem {
   id: string;
@@ -72,6 +80,7 @@ interface SyncResult {
   announcements: SyncItem[];
   truncated?: boolean;
   failedCourses?: string[];
+  submissionFailures?: number;
   lastSync: string;
 }
 const SYNC_KEY = "estuda-sync-v1";
@@ -223,7 +232,6 @@ function mergeSync(s: AppState, r: SyncResult): AppState {
     // mesmo título. O id legado `sync-<id>` também conta, para não duplicar
     // o que já foi sincronizado antes desta correção.
     const newId = `sync-${a.courseId}-${a.id}`;
-    if (assignments.some((x) => x.id === newId || x.id === `sync-${a.id}`)) return;
     const subjectId = courseToSubject.get(a.courseId) || subjects[0]?.id || "bio";
     // Sem prazo no Classroom = sem prazo no app (nunca inventar +7 dias).
     const dueISO = a.dueDate
@@ -232,7 +240,40 @@ function mergeSync(s: AppState, r: SyncResult): AppState {
     const dueLabel = !dueISO
       ? "sem prazo definido"
       : dueISO === dayISO(new Date()) ? "hoje, 23:59" : `até ${fmtDateBR(dueISO)}`;
-    assignments.push({ id: newId, subjectId, title: a.title, dueISO: dueISO ? `${dueISO}T23:59` : null, dueLabel });
+    // v1.4.0 — campos de status real vindos do sync. No re-sync, a
+    // atividade JÁ EXISTENTE é ATUALIZADA (status, nota, atraso, link,
+    // descrição, prazo) em vez de duplicada; o estado local do aluno
+    // (feita, anotação, checklist) é preservado.
+    const syncedFields = {
+      subjectId,
+      title: a.title,
+      dueISO: dueISO ? `${dueISO}T23:59` : null,
+      dueLabel,
+      syncState: a.submissionState ?? null,
+      assignedGrade: a.assignedGrade ?? null,
+      draftGrade: a.draftGrade ?? null,
+      maxPoints: a.maxPoints ?? null,
+      late: !!a.late,
+      alternateLink: a.alternateLink ?? null,
+      description: a.description || "",
+    };
+    const existingIdx = assignments.findIndex((x) => x.id === newId || x.id === `sync-${a.id}`);
+    if (existingIdx >= 0) {
+      const ex = assignments[existingIdx];
+      assignments[existingIdx] = {
+        ...ex,
+        ...syncedFields,
+        // Se o Classroom diz que foi entregue, o "feita" local deixa de
+        // ser necessário — o status real passa a valer.
+        doneLocal: a.submissionState === "TURNED_IN" || a.submissionState === "RETURNED" ? false : ex.doneLocal,
+      };
+      // Evento na agenda só quando há prazo real.
+      if (dueISO && !events.some((e) => e.id === `ev-sync-${a.courseId}-${a.id}` || e.id === `ev-sync-${a.id}`)) {
+        events.push({ id: `ev-sync-${a.courseId}-${a.id}`, title: a.title, dateISO: dueISO, time: "23:59", type: "entrega", origin: "classroom" });
+      }
+      return;
+    }
+    assignments.push({ id: newId, ...syncedFields });
     // Evento na agenda só quando há prazo real.
     if (dueISO && !events.some((e) => e.id === `ev-sync-${a.courseId}-${a.id}` || e.id === `ev-sync-${a.id}`)) {
       events.push({ id: `ev-sync-${a.courseId}-${a.id}`, title: a.title, dateISO: dueISO, time: "23:59", type: "entrega", origin: "classroom" });
@@ -256,7 +297,7 @@ function mergeSync(s: AppState, r: SyncResult): AppState {
   // UM único item de status de sync, atualizado a cada sincronização
   // (antes cada sync empilhava um item novo sem limite).
   const firstSubject = courseToSubject.values().next().value || subjects[0]?.id || "bio";
-  const statusText = `${r.totalCourses} turma(s), ${r.totalActivities} atividade(s), ${(r.materials || []).length} material(is) e ${(r.announcements || []).length} aviso(s) importados do Google Classroom.${r.truncated ? " Atenção: o limite de páginas foi atingido — pode haver mais itens no Classroom." : ""}${(r.failedCourses || []).length > 0 ? ` Não foi possível ler: ${(r.failedCourses || []).join(", ")}.` : ""}`;
+  const statusText = `${r.totalCourses} turma(s), ${r.totalActivities} atividade(s), ${(r.materials || []).length} material(is) e ${(r.announcements || []).length} aviso(s) importados do Google Classroom.${r.truncated ? " Atenção: o limite de páginas foi atingido — pode haver mais itens no Classroom." : ""}${(r.failedCourses || []).length > 0 ? ` Não foi possível ler: ${(r.failedCourses || []).join(", ")}.` : ""}${(r.submissionFailures || 0) > 0 ? ` ${r.submissionFailures} entrega(s) ficaram sem status.` : ""}`;
   const statusIdx = inbox.findIndex((i) => i.id === "i-sync-status");
   const statusItem = { id: "i-sync-status", subjectId: firstSubject, kind: "aviso" as const, title: "Classroom sincronizado", text: statusText, timeISO: new Date().toISOString(), read: false };
   if (statusIdx >= 0) inbox[statusIdx] = statusItem; else inbox.unshift(statusItem);
@@ -544,7 +585,7 @@ export default function Home() {
       </header>
 
       {tab === "inicio" && (
-        <HomeTab state={state} summaryText={summaryText} unread={unread} markRead={markRead} markAllRead={markAllRead}
+        <HomeTab state={state} update={update} say={say} summaryText={summaryText} unread={unread} markRead={markRead} markAllRead={markAllRead}
           goAgenda={() => setTab("agenda")} goStudy={() => { setTab("estudar"); }}
           auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={doLogin} onSync={() => runSync(false)} onLogout={doLogout} />
       )}
@@ -627,22 +668,229 @@ function LoginBanner({ auth, syncing, syncInfo, onLogin, onSync, onLogout }: {
   );
 }
 
+/* ---------------- v1.4.0: Tarefas ---------------- */
+type TaskFilter = "todas" | "a-entregar" | "entregues" | "atrasadas" | "sem-prazo";
+const TASK_FILTERS: { key: TaskFilter; label: string }[] = [
+  { key: "todas", label: "Todas" },
+  { key: "a-entregar", label: "A entregar" },
+  { key: "entregues", label: "Entregues" },
+  { key: "atrasadas", label: "Atrasadas" },
+  { key: "sem-prazo", label: "Sem prazo" },
+];
+function filterAssignments(list: Assignment[], filter: TaskFilter, subjectId: string | null, today: string): Assignment[] {
+  const bySubject = subjectId ? list.filter((a) => a.subjectId === subjectId) : list;
+  if (filter === "todas") return bySubject;
+  return bySubject.filter((a) => {
+    const k = assignmentStatus(a, today);
+    if (filter === "a-entregar") return k === "a-entregar" || k === "sem-entrega";
+    if (filter === "entregues") return k === "entregue" || k === "devolvida" || k === "feita";
+    if (filter === "atrasadas") return k === "atrasada";
+    if (filter === "sem-prazo") return k === "sem-prazo";
+    return true;
+  });
+}
+function statusBadge(a: Assignment, today: string) {
+  const meta = STATUS_META[assignmentStatus(a, today)];
+  return <span className="shrink-0 rounded-full px-2 py-1 text-[11px] font-black" style={{ background: meta.bg, color: meta.fg }}>{meta.label}</span>;
+}
+
+/** Resumo + exercícios de prática de UMA atividade real (gerados no
+ * aparelho a partir do enunciado e dos materiais). Nunca inventa: sem
+ * material suficiente, mostra a mensagem honesta. Nunca dá a resposta
+ * pronta da atividade avaliada. */
+function ActivityStudyView({ a, state }: { a: Assignment; state: AppState }) {
+  const materials = state.inbox
+    .filter((i) => i.subjectId === a.subjectId && i.kind === "material")
+    .map((i) => ({ title: i.title, text: i.text }));
+  const study = buildActivityStudy({
+    title: a.title,
+    description: a.description || "",
+    materials,
+    subjectName: subjectName(state, a.subjectId),
+  });
+  if (!study) {
+    if (!a.id.startsWith("sync-")) {
+      return <p className="text-sm" style={{ color: "var(--muted)" }}>Para esta atividade de exemplo, use a aba <b>Estudar</b> (quiz e flashcards prontos do assunto).</p>;
+    }
+    return (
+      <div className="rounded-xl bg-[#FFF3D6] p-3">
+        <p className="text-sm font-bold text-[#8A5A00]">Ainda não há material suficiente para gerar resumo/exercícios</p>
+        <p className="mt-1 text-sm text-[#8A5A00]">O enunciado desta atividade está curto ou sem materiais ligados. Abra o material no Classroom para estudar — depois da próxima sincronização, se o professor publicar mais material, o resumo aparece aqui.</p>
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      <div>
+        <p className="text-sm font-black">Resumo — o que a atividade pede</p>
+        <p className="mt-1 text-sm font-semibold">{study.asks}</p>
+        <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
+          {study.points.map((p, i) => <li key={i}>{p}</li>)}
+        </ul>
+        {study.materials.length > 0 && <p className="mt-2 text-xs" style={{ color: "var(--muted)" }}>Materiais ligados: {study.materials.join(" · ")}</p>}
+        <p className="mt-1 text-xs font-bold" style={{ color: "var(--muted)" }}>Fonte: {study.sourceLabel}</p>
+      </div>
+      <div>
+        <p className="text-sm font-black">Exercitar — pratique o assunto (não é a resposta da atividade)</p>
+        <p className="text-xs" style={{ color: "var(--muted)" }}>Responda com suas palavras e confira com os critérios abaixo. O Tutor explica o enunciado e orienta os passos — sem dar a resposta pronta.</p>
+        <div className="mt-2 space-y-2">
+          {study.practice.map((pr, i) => (
+            <details key={i} className="rounded-xl border p-3" style={{ borderColor: "var(--border)" }}>
+              <summary className="cursor-pointer text-sm font-bold">{i + 1}. {pr.q}</summary>
+              <p className="mt-2 text-xs font-black" style={{ color: "var(--muted)" }}>CORREÇÃO — uma boa resposta:</p>
+              <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm">
+                {pr.check.map((c, j) => <li key={j}>{c}</li>)}
+              </ul>
+              <p className="mt-1 text-xs font-bold" style={{ color: "var(--muted)" }}>Fonte: {pr.source}</p>
+            </details>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Cartão de atividade (v1.4.0): matéria, título, prazo, pontos, nota,
+ * selo de status e ações — detalhes, abrir no Classroom, entregar no
+ * Classroom (abre o link; a entrega acontece lá), marcar como feita
+ * (local, com desfazer), anotação e checklist de passos (locais). */
+function AssignmentCard({ a, state, update, say }: {
+  a: Assignment; state: AppState;
+  update: (fn: (s: AppState) => AppState) => void; say: (m: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [stepText, setStepText] = useState("");
+  const today = dayISO(new Date());
+  const grade = a.assignedGrade ?? a.draftGrade ?? null;
+  const delivered = a.syncState === "TURNED_IN" || a.syncState === "RETURNED";
+  const patch = (fn: (x: Assignment) => Assignment) =>
+    update((s) => ({ ...s, assignments: s.assignments.map((x) => (x.id === a.id ? fn(x) : x)) }));
+  return (
+    <article className="card p-3">
+      <div className="flex items-center gap-3">
+        <span className="h-10 w-1.5 shrink-0 rounded-full" style={{ background: subjectColor(state, a.subjectId) }} />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-bold">{a.title}</p>
+          <p className="text-xs" style={{ color: "var(--muted)" }}>
+            {subjectName(state, a.subjectId)} · {a.dueLabel}
+            {a.maxPoints !== null && a.maxPoints !== undefined ? ` · ${a.maxPoints} ponto(s)` : ""}
+            {grade !== null ? ` · Nota: ${grade}${a.maxPoints ? `/${a.maxPoints}` : ""}` : ""}
+            {a.draftGrade !== null && a.draftGrade !== undefined && a.assignedGrade === null ? " (rascunho)" : ""}
+          </p>
+        </div>
+        {statusBadge(a, today)}
+      </div>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button onClick={() => setOpen(!open)} className="min-h-11 rounded-full border px-3 py-1.5 text-xs font-bold" style={{ borderColor: "var(--border)" }}>{open ? "Fechar detalhes" : "Ver detalhes"}</button>
+        {a.alternateLink && <a href={a.alternateLink} target="_blank" rel="noreferrer" className="flex min-h-11 items-center rounded-full border px-3 py-1.5 text-xs font-bold text-[#1D6FF2]" style={{ borderColor: "var(--border)" }}>Abrir no Classroom ↗</a>}
+        {!delivered && (
+          <button
+            onClick={() => { patch((x) => ({ ...x, doneLocal: !x.doneLocal })); say(a.doneLocal ? "Marcada como a entregar de novo." : "Marcada como feita (só neste aparelho)."); }}
+            className="min-h-11 rounded-full px-3 py-1.5 text-xs font-black text-white"
+            style={{ background: a.doneLocal ? "#6B7686" : "#1FA36B" }}
+          >
+            {a.doneLocal ? "↩ Desfazer (não feita)" : "✓ Marcar como feita"}
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="mt-3 space-y-3 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+          {a.description && <p className="text-sm leading-snug"><b>Enunciado:</b> {a.description}</p>}
+          <div className="rounded-xl bg-[#EAF1FE] p-3">
+            <p className="text-sm font-black">Entregar no Classroom</p>
+            <p className="mt-1 text-sm leading-snug">O Estuda+ só lê o Classroom — a entrega é feita lá dentro. Toque no botão abaixo, entregue no navegador e, ao voltar, toque em <b>Sincronizar agora</b>: o status atualiza para “Entregue”.</p>
+            {a.alternateLink ? (
+              <a href={a.alternateLink} target="_blank" rel="noreferrer" className="btn-primary mt-2 inline-block min-h-11 rounded-full px-4 py-2 text-sm font-black text-white">Entregar no Classroom ↗</a>
+            ) : (
+              <p className="mt-2 text-sm font-bold">Sem link direto desta atividade — abra a turma no Classroom para entregar.</p>
+            )}
+          </div>
+          <div>
+            <p className="text-sm font-black">Minha anotação</p>
+            <textarea value={a.notes || ""} onChange={(e) => patch((x) => ({ ...x, notes: e.target.value }))} rows={2}
+              placeholder="Ex.: fazer primeiro a questão 2; revisar o capítulo 3 antes… (só neste aparelho)"
+              className="mt-1 w-full rounded-xl border p-2 text-sm" style={{ borderColor: "var(--border)", background: "var(--card)" }} />
+          </div>
+          <div>
+            <p className="text-sm font-black">Meus passos</p>
+            {(a.steps || []).length === 0 && <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Nenhum passo ainda — quebre a atividade em passos e marque cada um.</p>}
+            <div className="mt-1 space-y-1.5">
+              {(a.steps || []).map((st) => (
+                <label key={st.id} className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={st.done} onChange={(e) => patch((x) => ({ ...x, steps: (x.steps || []).map((s2) => (s2.id === st.id ? { ...s2, done: e.target.checked } : s2)) }))} className="h-5 w-5 shrink-0 accent-[#1FA36B]" />
+                  <span className="flex-1" style={{ textDecoration: st.done ? "line-through" : "none", opacity: st.done ? 0.6 : 1 }}>{st.text}</span>
+                  <button onClick={() => patch((x) => ({ ...x, steps: (x.steps || []).filter((s2) => s2.id !== st.id) }))} aria-label="Excluir passo" className="rounded-full bg-[#FDECEC] px-2 py-1 text-xs font-black text-[#E5484D]">✕</button>
+                </label>
+              ))}
+            </div>
+            <div className="mt-2 flex gap-2">
+              <input value={stepText} onChange={(e) => setStepText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && stepText.trim()) { patch((x) => ({ ...x, steps: [...(x.steps || []), { id: `st${Date.now()}`, text: stepText.trim(), done: false }] })); setStepText(""); } }}
+                placeholder="Novo passo… (Enter para adicionar)" className="min-w-0 flex-1 rounded-xl border px-3 py-2 text-sm" style={{ borderColor: "var(--border)", background: "var(--card)" }} />
+              <button onClick={() => { if (!stepText.trim()) return; patch((x) => ({ ...x, steps: [...(x.steps || []), { id: `st${Date.now()}`, text: stepText.trim(), done: false }] })); setStepText(""); }} className="btn-primary min-h-11 shrink-0 rounded-xl px-3 py-2 text-sm font-black text-white">Adicionar</button>
+            </div>
+            {(a.steps || []).length > 0 && <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>{(a.steps || []).filter((s2) => s2.done).length}/{(a.steps || []).length} passo(s) concluído(s).</p>}
+          </div>
+          <ActivityStudyView a={a} state={state} />
+        </div>
+      )}
+    </article>
+  );
+}
+
+function TaskCounters({ state }: { state: AppState }) {
+  const today = dayISO(new Date());
+  const tomorrow = dayISO(addDays(new Date(), 1));
+  const notDone = (a: Assignment) => !assignmentStatus(a, today).match(/^(entregue|devolvida|feita)$/);
+  const counts = {
+    hoje: state.assignments.filter((a) => a.dueISO?.slice(0, 10) === today && notDone(a)).length,
+    amanha: state.assignments.filter((a) => a.dueISO?.slice(0, 10) === tomorrow && notDone(a)).length,
+    atrasadas: state.assignments.filter((a) => assignmentStatus(a, today) === "atrasada").length,
+    entregues: state.assignments.filter((a) => ["entregue", "devolvida", "feita"].includes(assignmentStatus(a, today))).length,
+    comNota: state.assignments.filter((a) => a.assignedGrade !== null && a.assignedGrade !== undefined).length,
+  };
+  const items: [string, number, string][] = [
+    ["A entregar hoje", counts.hoje, "#FFF3D6"],
+    ["Amanhã", counts.amanha, "#EAF1FE"],
+    ["Atrasadas", counts.atrasadas, "#FDECEC"],
+    ["Entregues", counts.entregues, "#E6F7EE"],
+    ["Com nota", counts.comNota, "#F3EAFB"],
+  ];
+  return (
+    <div className="grid grid-cols-5 gap-1.5">
+      {items.map(([label, n, bg]) => (
+        <div key={label} className="rounded-2xl px-1 py-2 text-center" style={{ background: bg }}>
+          <p className="text-lg font-black leading-none">{n}</p>
+          <p className="mt-1 text-[9px] font-bold leading-tight" style={{ color: "var(--muted)" }}>{label}</p>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /* ---------------- Início ---------------- */
-function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, goStudy, auth, syncing, syncInfo, onLogin, onSync, onLogout }: {
-  state: AppState; summaryText: string; unread: number;
+function HomeTab({ state, update, say, summaryText, unread, markRead, markAllRead, goAgenda, goStudy, auth, syncing, syncInfo, onLogin, onSync, onLogout }: {
+  state: AppState; update: (fn: (s: AppState) => AppState) => void; say: (m: string) => void;
+  summaryText: string; unread: number;
   markRead: (id: string) => void; markAllRead: () => void;
   goAgenda: () => void; goStudy: () => void;
   auth: AuthStatus | null; syncing: boolean; syncInfo: SyncResult | null;
   onLogin: () => void; onSync: () => void; onLogout: () => void;
 }) {
   const today = dayISO(new Date());
+  const [taskFilter, setTaskFilter] = useState<TaskFilter>("todas");
+  const [taskSubject, setTaskSubject] = useState<string | null>(null);
+  const [inboxTab, setInboxTab] = useState<"avisos" | "materiais">("avisos");
+  const [inboxSubject, setInboxSubject] = useState<string | null>(null);
   const sortedAssignments = [...state.assignments].sort((a, b) => {
     if (!a.dueISO && !b.dueISO) return a.title.localeCompare(b.title);
     if (!a.dueISO) return 1;
     if (!b.dueISO) return -1;
     return a.dueISO.localeCompare(b.dueISO);
   });
+  const filteredAssignments = filterAssignments(sortedAssignments, taskFilter, taskSubject, today);
   const noDue = sortedAssignments.filter((a) => !a.dueISO);
+  const inboxList = state.inbox.filter((i) => (inboxTab === "avisos" ? i.kind === "aviso" : i.kind === "material") && (!inboxSubject || i.subjectId === inboxSubject));
+  const inboxUnread = inboxList.filter((i) => !i.read).length;
   return (
     <div className="space-y-3">
       <LoginBanner auth={auth} syncing={syncing} syncInfo={syncInfo} onLogin={onLogin} onSync={onSync} onLogout={onLogout} />
@@ -657,28 +905,33 @@ function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, 
       </section>
 
       <section>
-        <h3 className="mb-2 px-1 text-base font-black">Para entregar</h3>
+        <h3 className="mb-2 px-1 text-base font-black">Tarefas</h3>
+        <TaskCounters state={state} />
+        <div className="no-scrollbar mt-2 flex gap-2 overflow-x-auto">
+          {TASK_FILTERS.map((f) => (
+            <button key={f.key} onClick={() => setTaskFilter(f.key)} className="min-h-11 shrink-0 rounded-full px-4 py-2 text-sm font-bold"
+              style={taskFilter === f.key ? { background: "#1D6FF2", color: "#fff" } : { background: "var(--card)", color: "var(--muted)" }}>{f.label}</button>
+          ))}
+          <select value={taskSubject || ""} onChange={(e) => setTaskSubject(e.target.value || null)} aria-label="Filtrar por matéria"
+            className="min-h-11 shrink-0 rounded-full px-3 py-2 text-sm font-bold" style={{ background: "var(--card)", color: "var(--muted)", border: "1px solid var(--border)" }}>
+            <option value="">Todas as matérias</option>
+            {state.subjects.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </div>
         {sortedAssignments.length === 0 ? (
-          <div className="card p-4 text-center">
+          <div className="card mt-2 p-4 text-center">
             <p className="text-2xl">📭</p>
             <p className="mt-1 text-sm font-bold">Nenhuma atividade por aqui</p>
             <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>{auth?.connected ? "Sincronize de novo para buscar atividades novas do Classroom." : "Entre com a conta do Classroom para trazer suas atividades reais, ou explore os exemplos em Matérias."}</p>
           </div>
+        ) : filteredAssignments.length === 0 ? (
+          <div className="card mt-2 p-4 text-center">
+            <p className="text-sm font-bold">Nada neste filtro</p>
+            <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>Nenhuma atividade {taskFilter === "todas" ? "" : `“${TASK_FILTERS.find((f) => f.key === taskFilter)?.label}” `}{taskSubject ? `em ${subjectName(state, taskSubject)} ` : ""}no momento. Toque em “Todas” para ver tudo.</p>
+          </div>
         ) : (
-          <div className="space-y-2">
-            {sortedAssignments.map((a) => {
-              const overdue = !!a.dueISO && a.dueISO.slice(0, 10) < today;
-              return (
-                <div key={a.id} className="card flex items-center gap-3 p-3">
-                  <span className="h-10 w-1.5 shrink-0 rounded-full" style={{ background: subjectColor(state, a.subjectId) }} />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-bold">{a.title}</p>
-                    <p className="text-xs" style={{ color: "var(--muted)" }}>{subjectName(state, a.subjectId)} · {a.dueLabel}</p>
-                  </div>
-                  <span className="shrink-0 rounded-full px-2 py-1 text-[11px] font-black" style={overdue ? { background: "#FDECEC", color: "#E5484D" } : a.dueISO ? { background: "#FFF3D6", color: "#8A5A00" } : { background: "#F3F5FA", color: "var(--muted)" }}>{overdue ? "⚠️ atrasada" : `⏰ ${a.dueLabel}`}</span>
-                </div>
-              );
-            })}
+          <div className="mt-2 space-y-2">
+            {filteredAssignments.map((a) => <AssignmentCard key={a.id} a={a} state={state} update={update} say={say} />)}
           </div>
         )}
         {noDue.length > 0 && (
@@ -689,17 +942,30 @@ function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, 
       <section>
         <div className="mb-2 flex items-center justify-between px-1">
           <h3 className="text-base font-black">Chegou no Classroom {unread > 0 && <span className="ml-1 rounded-full bg-[#E5484D] px-2 py-0.5 text-[11px] text-white">{unread} novo(s)</span>}</h3>
-          {unread > 0 && <button onClick={markAllRead} className="text-xs font-bold text-[#1D6FF2]">Marcar tudo como lido</button>}
+          {unread > 0 && <button onClick={markAllRead} className="min-h-11 text-xs font-bold text-[#1D6FF2]">Marcar tudo como lido</button>}
         </div>
         <p className="mb-2 px-1 text-[11px]" style={{ color: "var(--muted)" }}>{auth?.connected ? "Turmas reais importadas do Classroom — após a sincronização, só ficam as suas turmas reais; os exemplos são removidos." : "Dados de demonstração — não são posts reais do Classroom."}</p>
-        {state.inbox.length === 0 ? (
+        <div className="mb-2 flex gap-2">
+          {(["avisos", "materiais"] as const).map((t) => (
+            <button key={t} onClick={() => setInboxTab(t)} className="min-h-11 flex-1 rounded-full px-4 py-2 text-sm font-bold capitalize"
+              style={inboxTab === t ? { background: "#1D6FF2", color: "#fff" } : { background: "var(--card)", color: "var(--muted)" }}>
+              {t === "avisos" ? "📢 Avisos" : "📎 Materiais"}{inboxTab === t && inboxUnread > 0 ? ` (${inboxUnread})` : ""}
+            </button>
+          ))}
+          <select value={inboxSubject || ""} onChange={(e) => setInboxSubject(e.target.value || null)} aria-label="Filtrar por matéria"
+            className="min-h-11 rounded-full px-2 py-2 text-sm font-bold" style={{ background: "var(--card)", color: "var(--muted)", border: "1px solid var(--border)" }}>
+            <option value="">Matéria</option>
+            {state.subjects.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </div>
+        {inboxList.length === 0 ? (
           <div className="card p-4 text-center">
-            <p className="text-sm font-bold">Nenhum aviso ainda</p>
-            <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>Os avisos e materiais do Classroom aparecem aqui depois da sincronização.</p>
+            <p className="text-sm font-bold">Nenhum {inboxTab === "avisos" ? "aviso" : "material"} {inboxSubject ? `em ${subjectName(state, inboxSubject)} ` : ""}ainda</p>
+            <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>{inboxTab === "avisos" ? "Os avisos dos professores aparecem aqui depois da sincronização." : "Os materiais publicados pelos professores aparecem aqui depois da sincronização."}</p>
           </div>
         ) : (
           <div className="space-y-2">
-            {state.inbox.map((item) => (
+            {inboxList.map((item) => (
               <article key={item.id} className="card p-3" style={{ opacity: item.read ? 0.65 : 1 }}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -709,7 +975,7 @@ function HomeTab({ state, summaryText, unread, markRead, markAllRead, goAgenda, 
                     {item.link && <a href={item.link} target="_blank" rel="noreferrer" className="mt-1 inline-block text-xs font-bold text-[#1D6FF2]">Abrir no Classroom ↗</a>}
                     {item.suggestion && <p className="mt-1 rounded-lg bg-[#FFF3D6] p-2 text-xs font-semibold text-[#8A5A00]">🤖 Sugestão da IA: {item.suggestion.title} em {fmtDateBR(item.suggestion.dateISO)} — {item.suggestion.detail}</p>}
                   </div>
-                  {!item.read && <button onClick={() => markRead(item.id)} className="shrink-0 rounded-full bg-[#1D6FF2] px-3 py-1.5 text-xs font-black text-white">Marcar lido</button>}
+                  {!item.read && <button onClick={() => markRead(item.id)} className="min-h-11 shrink-0 rounded-full bg-[#1D6FF2] px-3 py-1.5 text-xs font-black text-white">Marcar lido</button>}
                 </div>
               </article>
             ))}
@@ -746,6 +1012,7 @@ function SubjectsTab({ state, selected, setSelected, subTab, setSubTab, onUpload
   mergeFrom: string | null; setMergeFrom: (v: string | null) => void; mergeTo: string; setMergeTo: (v: string) => void; doMerge: () => void;
   update: (fn: (s: AppState) => AppState) => void; say: (m: string) => void;
 }) {
+  const [subjectTaskFilter, setSubjectTaskFilter] = useState<TaskFilter>("todas");
   const subj = state.subjects.find((s) => s.id === selected);
   if (!subj) {
     if (state.subjects.length === 0) {
@@ -765,12 +1032,19 @@ function SubjectsTab({ state, selected, setSelected, subTab, setSubTab, onUpload
         <h2 className="px-1 text-lg font-black">Matérias</h2>
         {state.subjects.map((s) => {
           const pend = state.assignments.filter((a) => a.subjectId === s.id).length;
+          const prog = subjectProgress(state.assignments.filter((a) => a.subjectId === s.id), dayISO(new Date()));
           return (
             <button key={s.id} onClick={() => setSelected(s.id)} className="card flex w-full items-center gap-3 p-3 text-left">
               <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-lg font-black text-white" style={{ background: s.color }}>{s.name[0]}</span>
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm font-bold">{s.name}</span>
                 <span className="block text-xs" style={{ color: "var(--muted)" }}>{s.turma} · aulas {s.aulas}</span>
+                {prog !== null && (
+                  <span className="mt-1 block">
+                    <span className="block h-1.5 overflow-hidden rounded-full bg-[#E4E8F0]"><span className="block h-full rounded-full bg-[#1FA36B]" style={{ width: `${prog}%` }} /></span>
+                    <span className="text-[11px] font-bold text-[#1FA36B]">{prog}% das atividades entregues/no prazo</span>
+                  </span>
+                )}
               </span>
               {s.grade && <span className="rounded-full bg-[#E6F7EE] px-2 py-1 text-xs font-black text-[#1FA36B]">Média {s.grade}</span>}
               {pend > 0 && <span className="rounded-full bg-[#FDECEC] px-2 py-1 text-xs font-black text-[#E5484D]">{pend} pendente(s)</span>}
@@ -837,10 +1111,30 @@ function SubjectsTab({ state, selected, setSelected, subTab, setSubTab, onUpload
 
       {subTab === "atividades" && (
         <div className="space-y-2">
-          {state.assignments.filter((a) => a.subjectId === subj.id).map((a) => (
-            <div key={a.id} className="card p-3"><p className="text-sm font-bold">{a.title}</p><p className="text-xs" style={{ color: "var(--muted)" }}>Entrega: {a.dueLabel}</p></div>
-          ))}
-          {state.assignments.filter((a) => a.subjectId === subj.id).length === 0 && <p className="card p-4 text-sm" style={{ color: "var(--muted)" }}>Nenhuma atividade pendente nesta matéria.</p>}
+          {(() => {
+            const prog = subjectProgress(state.assignments.filter((a) => a.subjectId === subj.id), dayISO(new Date()));
+            const list = filterAssignments(state.assignments.filter((a) => a.subjectId === subj.id), subjectTaskFilter, null, dayISO(new Date()));
+            return (
+              <>
+                {prog !== null && (
+                  <div className="card p-3">
+                    <div className="flex justify-between text-xs font-bold"><span>Progresso da matéria</span><span>{prog}% entregue/no prazo</span></div>
+                    <div className="mt-1 h-2 overflow-hidden rounded-full bg-[#E4E8F0]"><div className="h-full rounded-full bg-[#1FA36B]" style={{ width: `${prog}%` }} /></div>
+                    <p className="mt-1 text-[11px]" style={{ color: "var(--muted)" }}>Entregues, devolvidas ou marcadas como feitas, sobre o total de atividades da matéria.</p>
+                  </div>
+                )}
+                <div className="no-scrollbar flex gap-2 overflow-x-auto">
+                  {TASK_FILTERS.map((f) => (
+                    <button key={f.key} onClick={() => setSubjectTaskFilter(f.key)} className="min-h-11 shrink-0 rounded-full px-4 py-2 text-sm font-bold"
+                      style={subjectTaskFilter === f.key ? { background: "#1D6FF2", color: "#fff" } : { background: "var(--card)", color: "var(--muted)" }}>{f.label}</button>
+                  ))}
+                </div>
+                {list.map((a) => <AssignmentCard key={a.id} a={a} state={state} update={update} say={say} />)}
+                {state.assignments.filter((a) => a.subjectId === subj.id).length === 0 && <p className="card p-4 text-sm" style={{ color: "var(--muted)" }}>Nenhuma atividade pendente nesta matéria.</p>}
+                {state.assignments.filter((a) => a.subjectId === subj.id).length > 0 && list.length === 0 && <p className="card p-4 text-sm" style={{ color: "var(--muted)" }}>Nenhuma atividade neste filtro — toque em “Todas” para ver tudo.</p>}
+              </>
+            );
+          })()}
         </div>
       )}
       {subTab === "materiais" && (
@@ -870,10 +1164,15 @@ function SubjectsTab({ state, selected, setSelected, subTab, setSubTab, onUpload
       )}
       {subTab === "avisos" && (
         <div className="space-y-2">
-          {state.inbox.filter((i) => i.subjectId === subj.id).map((i) => (
-            <div key={i.id} className="card p-3"><p className="text-sm font-bold">{i.title}</p><p className="text-sm">{i.text}</p><p className="text-xs" style={{ color: "var(--muted)" }}>{relTime(i.timeISO)}</p></div>
+          {state.inbox.filter((i) => i.subjectId === subj.id && i.kind === "aviso").map((i) => (
+            <div key={i.id} className="card p-3" style={{ opacity: i.read ? 0.65 : 1 }}>
+              <p className="text-sm font-bold">{i.title}</p><p className="text-sm">{i.text}</p>
+              <p className="text-xs" style={{ color: "var(--muted)" }}>{relTime(i.timeISO)}</p>
+              {i.link && <a href={i.link} target="_blank" rel="noreferrer" className="mt-1 inline-block text-xs font-bold text-[#1D6FF2]">Abrir no Classroom ↗</a>}
+              {!i.read && <button onClick={() => update((s) => ({ ...s, inbox: s.inbox.map((x) => (x.id === i.id ? { ...x, read: true } : x)) }))} className="mt-2 min-h-11 rounded-full bg-[#1D6FF2] px-3 py-1.5 text-xs font-black text-white">Marcar lido</button>}
+            </div>
           ))}
-          {state.inbox.filter((i) => i.subjectId === subj.id).length === 0 && <p className="card p-4 text-sm" style={{ color: "var(--muted)" }}>Nenhum aviso nesta matéria.</p>}
+          {state.inbox.filter((i) => i.subjectId === subj.id && i.kind === "aviso").length === 0 && <p className="card p-4 text-sm" style={{ color: "var(--muted)" }}>Nenhum aviso nesta matéria. Os materiais ficam na aba Materiais.</p>}
         </div>
       )}
       {subTab === "assuntos" && (
@@ -1041,6 +1340,9 @@ function StudyTab({ state, update, topic, setTopic, mode, setMode, say, onActivi
   const flashFor = topic === "divisao" ? FLASH_DIVISAO : topic === "genetica" ? FLASH_GENETICA : topic === "funcoes" ? FLASH_FUNCOES : null;
   const hasOwnContent = quizFor !== null;
   const isDivisao = topic === "divisao";
+  const [activityId, setActivityId] = useState("");
+  const realAssignments = state.assignments.filter((a) => a.id.startsWith("sync-"));
+  const chosenActivity = realAssignments.find((a) => a.id === activityId) || null;
   // Sem assuntos (ex.: dados de exemplo removidos após a sincronização e
   // nenhuma matéria real mapeada ainda) — não quebrar a aba.
   if (!topicObj) {
@@ -1072,6 +1374,28 @@ function StudyTab({ state, update, topic, setTopic, mode, setMode, say, onActivi
       </div>
 
       {mode === "quiz" && (hasOwnContent ? <QuizRunner key={topic} title={`Quiz — ${topicObj.name}`} questions={quizFor!} quizKey={topic} state={state} update={update} onFinish={onActivity} /> : <p className="card p-4 text-sm leading-relaxed">Ainda não há quiz pronto para <b>{topicObj.name}</b> — use o resumo/Explique simples abaixo e revise o material da matéria. Os quizzes prontos hoje são os dos assuntos de exemplo (Divisão celular, Genética mendeliana e Funções).</p>)}
+
+      <section className="card p-4">
+        <h3 className="text-base font-black">Estudar por atividade real</h3>
+        <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>Escolha uma atividade do Classroom: o app gera resumo e exercícios de prática a partir do enunciado e dos materiais — sem dar a resposta pronta da atividade avaliada.</p>
+        {realAssignments.length === 0 ? (
+          <p className="mt-2 text-sm">Nenhuma atividade real sincronizada ainda. Entre com a conta do Classroom e toque em “Sincronizar agora” na aba Início.</p>
+        ) : (
+          <>
+            <select value={activityId} onChange={(e) => setActivityId(e.target.value)} aria-label="Escolher atividade"
+              className="mt-2 min-h-11 w-full rounded-xl border px-3 py-2 text-sm" style={{ borderColor: "var(--border)", background: "var(--card)" }}>
+              <option value="">Escolha uma atividade…</option>
+              {realAssignments.map((a) => <option key={a.id} value={a.id}>{subjectName(state, a.subjectId)} — {a.title}</option>)}
+            </select>
+            {chosenActivity && (
+              <div className="mt-3">
+                <div className="mb-2 flex items-center gap-2">{statusBadge(chosenActivity, dayISO(new Date()))}<span className="text-xs" style={{ color: "var(--muted)" }}>{chosenActivity.dueLabel}{chosenActivity.assignedGrade !== null && chosenActivity.assignedGrade !== undefined ? ` · Nota: ${chosenActivity.assignedGrade}` : ""}</span></div>
+                <ActivityStudyView a={chosenActivity} state={state} />
+              </div>
+            )}
+          </>
+        )}
+      </section>
       {mode === "simulado" && <QuizRunner key="simulado" title="Simulado misto — Biologia + Matemática" questions={SIMULADO} quizKey="simulado" state={state} update={update} onFinish={onActivity} timed seconds={20 * 60} />}
       {mode === "flash" && (hasOwnContent ? <FlashDeck key={topic} cards={flashFor!} say={say} /> : <p className="card p-4 text-sm leading-relaxed">Ainda não há flashcards prontos para <b>{topicObj.name}</b> — use o resumo/Explique simples abaixo e revise o material da matéria.</p>)}
       {mode === "discursiva" && (isDivisao ? <Discursiva /> : <p className="card p-4 text-sm">A discursiva guiada está disponível para <b>Divisão celular</b>. Escolha esse assunto acima.</p>)}
@@ -1423,7 +1747,8 @@ function ProfileTab({ state, update, exportData, wipeAll, removeDemo, showConnec
       <section className="card p-4">
         <h3 className="text-base font-black">Sobre e privacidade</h3>
         <p className="mt-1 text-sm leading-relaxed">Estuda+ só lê o Classroom — nunca publica, entrega ou altera nada em seu nome. Escopos de leitura apenas. Em modo demonstração, nenhum dado sai do seu aparelho.</p>
-        <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Versão 1.3.0 · Produção (Next.js) · PWA instalável · Login Google (só Classroom)</p>
+        <p className="mt-2 text-sm leading-relaxed"><b>Entrega de atividades:</b> o app não envia a entrega pela API — isso exigiria um escopo de escrita e novo consentimento. Para entregar, use o botão “Entregar no Classroom” no cartão da atividade e entregue no navegador; depois toque em “Sincronizar agora” e o status vira “Entregue”.</p>
+        <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>Versão 1.4.0 · Produção (Next.js) · PWA instalável · Login Google (só Classroom)</p>
       </section>
     </div>
   );
